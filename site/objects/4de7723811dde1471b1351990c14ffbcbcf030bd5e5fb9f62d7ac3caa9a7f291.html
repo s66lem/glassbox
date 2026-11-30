@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en" data-view="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prisma CLI v4.16.2 X-Ray — Glassbox</title>
+  <link rel="icon" href="../../icon.svg" type="image/svg+xml">
+  <script>try{var v=localStorage.getItem('glassbox-view');if(v==='tech'||v==='normal'){document.documentElement.dataset.view=v;}}catch(e){}</script>
+  <style>
+:root {
+  --bg: #070d1f;
+  --surface: #0e1933;
+  --surface-alt: #132245;
+  --border: #1e335c;
+  --text: #e6eefc;
+  --muted: #8fa6cc;
+  --accent: #22d3ee;
+  --accent-2: #38bdf8;
+  --clean: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+* { box-sizing: border-box; }
+html[data-view="normal"] .view-tech { display: none !important; }
+html[data-view="tech"] .view-normal { display: none !important; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: radial-gradient(circle at top right, #112240 0%, var(--bg) 52%);
+  color: var(--text);
+  line-height: 1.55;
+  min-height: 100vh;
+}
+a { color: var(--accent-2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
+.container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+header.nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 26px;
+}
+.brand { display: flex; align-items: center; gap: 12px; color: var(--text); font-weight: 700; font-size: 1.15rem; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+.view-toggle {
+  display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px; gap: 2px;
+}
+.view-btn {
+  appearance: none; border: 0; background: transparent; color: var(--muted);
+  padding: 6px 14px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+}
+html[data-view="normal"] .view-btn[data-set-view="normal"],
+html[data-view="tech"] .view-btn[data-set-view="tech"] {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent));
+  color: #061024;
+}
+.subtitle { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+.grid { display: grid; gap: 16px; }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); }
+.card {
+  background: rgba(14, 25, 51, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+.banner {
+  border-left: 4px solid var(--accent);
+  background: rgba(19, 34, 69, 0.88);
+}
+.banner-safe { border-left-color: var(--clean); }
+.banner-watch { border-left-color: var(--warn); }
+.banner-concerning { border-left-color: var(--danger); }
+.banner-inconclusive { border-left-color: var(--muted); }
+.stat-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.stat-value { font-size: 1.55rem; font-weight: 700; margin-top: 4px; color: var(--text); }
+.badge {
+  display: inline-block; padding: 3px 10px; border-radius: 999px;
+  font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase;
+  border: 1px solid transparent; white-space: nowrap;
+}
+.badge-clean { background: rgba(52, 211, 153, 0.14); color: var(--clean); border-color: rgba(52, 211, 153, 0.35); }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: var(--accent-2); border-color: rgba(56, 189, 248, 0.35); }
+.badge-warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.badge-danger { background: rgba(251, 113, 133, 0.14); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+.badge-muted { background: rgba(143, 166, 204, 0.12); color: var(--muted); border-color: rgba(143, 166, 204, 0.28); }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
+tr:last-child td { border-bottom: none; }
+.section-title { font-size: 1.05rem; margin: 26px 0 12px; }
+.disclosure-item {
+  border-left: 3px solid var(--accent);
+  padding: 12px 15px; background: var(--surface-alt); border-radius: 8px; margin-bottom: 10px;
+}
+.disclosure-high { border-left-color: var(--danger); }
+.disclosure-medium { border-left-color: var(--warn); }
+.disclosure-low { border-left-color: var(--accent-2); }
+.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+input[type="search"] {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+}
+.diff-add { color: var(--danger); font-weight: 600; }
+.diff-rem { color: var(--clean); font-weight: 600; }
+.plain-list { margin: 8px 0 0; padding-left: 20px; }
+.plain-list li { margin-bottom: 6px; }
+footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.82rem; }
+</style>
+</head>
+<body>
+  <div class="container">
+    <header class="nav">
+      <a class="brand" href="../../index.html">
+        <img src="../../icon.svg" alt="Glassbox">
+        <span>Glassbox</span>
+      </a>
+      <div class="view-toggle" role="group" aria-label="View mode">
+        <button type="button" class="view-btn" data-set-view="normal">Normal</button>
+        <button type="button" class="view-btn" data-set-view="tech">Technical</button>
+      </div>
+    </header>
+<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;"><div><h1 style="margin:0;">Prisma CLI <code style="color:var(--accent);">v4.16.2</code></h1><p class="subtitle view-normal">Clean-room privacy check (no personal data on test machine)</p><p class="subtitle view-tech">Kind: cli · Platform: windows/x86_64 · Health: ok · Backend: builtin-rust-mitm</p></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="badge badge-danger mono" style="font-weight:700;">46/100 · D</span><span class="badge badge-danger view-normal" style="font-size:0.86rem;padding:6px 14px;">Collects Hardware &amp; Usage</span><span class="badge badge-danger view-tech" style="font-size:0.85rem;padding:6px 14px;">Telemetry: heavy</span></div></div>
+<div class="view-normal"><div class="card banner banner-concerning" style="margin-top:18px;"><div class="stat-label">Bottom Line</div><p style="margin:6px 0 0;font-size:1.06rem;">Prisma CLI sends hardware fingerprint details, tracking IDs, and usage activity back to Prisma by default.</p><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;"><span class="badge badge-muted mono" style="font-size:0.75rem;">-18 Hardware fingerprint (1 field)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-11 Tracking IDs (2 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-10 Usage activity (5 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-7 System/environment info (10 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-8 Telemetry server (1)</span></div></div><h2 class="section-title">Who It Talks To</h2><div class="disclosure-item disclosure-high"><div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;"><strong>Prisma</strong><span class="badge badge-danger">telemetry</span></div><div>Sent your computer&#39;s hardware details, a tracking ID, which commands you ran, and your operating system and app version to Prisma for usage reporting (2 times).</div></div><h2 class="section-title">What It Sends</h2><div class="grid grid-2"><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Personal Info</strong><span class="badge badge-clean">None detected</span></div><p class="subtitle" style="margin-top:8px;">No emails, usernames, or personal file paths were sent.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Your Computer &amp; Hardware</strong><span class="badge badge-danger">Hardware fingerprint sent</span></div><p class="subtitle" style="margin-top:8px;">Shares identifying hardware traits such as CPU model, memory size, or a unique machine signature.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Tracking IDs</strong><span class="badge badge-warn">Uses tracking IDs</span></div><p class="subtitle" style="margin-top:8px;">Attaches an anonymous ID so multiple runs can be linked together over time.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>What You Did</strong><span class="badge badge-warn">Logs activity</span></div><p class="subtitle" style="margin-top:8px;">Reports which commands you ran and high-level project/configuration metadata.</p></div></div><h2 class="section-title">What Changed Between Versions</h2><div class="grid grid-2"><a class="card" style="display:block;color:inherit;" href="../../diffs/prisma-cli/4.16.2-to-5.22.0-3621fa7603b2da0c.html"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>v4.16.2 &rarr; v5.22.0</strong><span class="badge badge-clean">Better for privacy</span></div><p class="subtitle" style="margin-top:8px;">Good news: v5.22.0 sends less data or phones home less often than v4.16.2.</p></a></div><h2 class="section-title">What You Can Do</h2><div class="card">Look for a telemetry or usage-sharing opt-out in the app&#39;s settings, or block these servers in your firewall if you prefer privacy.</div></div>
+<div class="view-tech"><div class="grid grid-4" style="margin-top:20px;"><div class="card"><div class="stat-label">Requests</div><div class="stat-value">2</div></div><div class="card"><div class="stat-label">Outbound Body Bytes</div><div class="stat-value">0 B</div></div><div class="card"><div class="stat-label">Domains (Telemetry)</div><div class="stat-value">1 (1)</div></div><div class="card"><div class="stat-label">Decoded Fields</div><div class="stat-value">20</div></div></div><h2 class="section-title">Capture Health &amp; Scenarios</h2><div class="card" style="overflow-x:auto;"><div style="margin-bottom:10px;">Run Health: <span class="badge badge-clean">ok</span></div><table><thead><tr><th>Scenario</th><th>Command</th><th>Exit Code</th><th>Duration</th></tr></thead><tbody><tr><td><code>version-check</code></td><td><code>prisma.cmd --version</code></td><td><code>0</code></td><td>1166 ms</td></tr><tr><td><code>validate-schema</code></td><td><code>prisma.cmd validate</code></td><td><code>0</code></td><td>679 ms</td></tr></tbody></table></div><h2 class="section-title">Technical Disclosures</h2><div class="disclosure-item disclosure-high"><div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;"><strong><code>checkpoint.prisma.io</code></strong><span class="badge badge-danger">telemetry</span></div><div>Sends device/machine fingerprint data (`query.signature`); persistent or session tracking IDs (`query.client_event_id`, `query.previous_client_event_id`); command and feature usage behavior (`query.cli_path_hash`, `query.command`, `query.project_hash`); OS, runtime, and version context (`header.user-agent`, `query.arch`, `query.checkpoint_version`) to checkpoint.prisma.io (Prisma — CLI usage telemetry and version update check) across 2 requests (20 query/header fields).</div></div><h2 class="section-title">Version Diffs</h2><div class="grid grid-2"><a class="card" style="display:block;color:inherit;" href="../../diffs/prisma-cli/4.16.2-to-5.22.0-3621fa7603b2da0c.html"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>4.16.2 &rarr; 5.22.0</strong><span class="badge badge-clean">IMPROVED</span></div><div class="subtitle">Telemetry footprint reduced from 4.16.2 to 5.22.0</div></a></div><h2 class="section-title">Contacted Domains (1)</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Host</th><th>Vendor</th><th>Category</th><th>Requests</th><th>Body</th><th>Fields</th></tr></thead><tbody><tr><td><code>checkpoint.prisma.io</code><div style="color:var(--muted);font-size:0.8rem;">CLI usage telemetry and version update check</div></td><td>Prisma</td><td><span class="badge badge-info">telemetry</span></td><td>2</td><td>0 B</td><td>20</td></tr></tbody></table></div><h2 class="section-title">Endpoints &amp; Process Attribution (1)</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Endpoint</th><th>Formats / Encodings</th><th>Scenarios</th><th>Processes</th><th>Reqs</th></tr></thead><tbody><tr><td><code>GET https://checkpoint.prisma.io/v1/check/prisma</code></td><td><code>empty (identity)</code></td><td><code>validate-schema, version-check</code></td><td><code>node.exe (pid 45072), node.exe (pid 60800)</code></td><td>2</td></tr></tbody></table></div><h2 class="section-title">Normalized Payload &amp; Header Fields (20)</h2><div class="controls"><input type="search" id="field-filter" placeholder="Filter fields, categories, or hosts..." style="min-width:280px;"></div><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Field Path</th><th>Category</th><th>Source</th><th>Types</th><th>Entropy</th><th>Clean-Room Sample</th></tr></thead><tbody id="field-tbody"><tr data-field="query.signature device_fingerprint checkpoint.prisma.io"><td><code>query.signature</code><div style="color:var(--muted);font-size:0.78rem;">Transmits a persistent machine or device fingerprint</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>query</code></td><td><code>string</code></td><td><code>3.73</code></td><td><code>2d4b6d89-d7cc-427e-82b5-a010a074a04c</code></td></tr><tr data-field="query.client_event_id session_tracking checkpoint.prisma.io"><td><code>query.client_event_id</code><div style="color:var(--muted);font-size:0.78rem;">Correlates requests via a session or trace identifier</div></td><td><span class="badge badge-warn">session_tracking</span></td><td><code>query</code></td><td><code>string</code></td><td><code>3.86</code></td><td><code>e74cdab2-11ff-44ac-b16e-a05d7842228c</code></td></tr><tr data-field="query.previous_client_event_id session_tracking checkpoint.prisma.io"><td><code>query.previous_client_event_id</code><div style="color:var(--muted);font-size:0.78rem;">Correlates requests via a session or trace identifier</div></td><td><span class="badge badge-warn">session_tracking</span></td><td><code>query</code></td><td><code>string</code></td><td><code>3.77</code></td><td><code>e74cdab2-11ff-44ac-b16e-a05d7842228c</code></td></tr><tr data-field="query.cli_path_hash usage_behavior checkpoint.prisma.io"><td><code>query.cli_path_hash</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.75</code></td><td><code>b410887d</code></td></tr><tr data-field="query.command usage_behavior checkpoint.prisma.io"><td><code>query.command</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.95</code></td><td><code>--version</code></td></tr><tr data-field="query.project_hash usage_behavior checkpoint.prisma.io"><td><code>query.project_hash</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.75</code></td><td><code>ee170cd7</code></td></tr><tr data-field="query.schema_generators_providers usage_behavior checkpoint.prisma.io"><td><code>query.schema_generators_providers</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>query</code></td><td><code>string</code></td><td><code>3.62</code></td><td><code>prisma-client-js</code></td></tr><tr data-field="query.schema_providers usage_behavior checkpoint.prisma.io"><td><code>query.schema_providers</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.58</code></td><td><code>sqlite</code></td></tr><tr data-field="header.user-agent environment_context checkpoint.prisma.io"><td><code>header.user-agent</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>header</code></td><td><code>string</code></td><td><code>3.92</code></td><td><code>prisma/js-checkpoint</code></td></tr><tr data-field="query.arch environment_context checkpoint.prisma.io"><td><code>query.arch</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>0.00</code></td><td><code>x64</code></td></tr><tr data-field="query.checkpoint_version environment_context checkpoint.prisma.io"><td><code>query.checkpoint_version</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>0.00</code></td><td><code>4</code></td></tr><tr data-field="query.ci environment_context checkpoint.prisma.io"><td><code>query.ci</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>false</code></td></tr><tr data-field="query.ci_name environment_context checkpoint.prisma.io"><td><code>query.ci_name</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>0.00</code></td><td><code></code></td></tr><tr data-field="query.cli_install_type environment_context checkpoint.prisma.io"><td><code>query.cli_install_type</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>1.92</code></td><td><code>local</code></td></tr><tr data-field="query.local_timestamp environment_context checkpoint.prisma.io"><td><code>query.local_timestamp</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>3.17</code></td><td><code>2026-11-29T20:27:53-06:00</code></td></tr><tr data-field="query.node_version environment_context checkpoint.prisma.io"><td><code>query.node_version</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.75</code></td><td><code>v24.19.0</code></td></tr><tr data-field="query.os environment_context checkpoint.prisma.io"><td><code>query.os</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>win32</code></td></tr><tr data-field="query.version environment_context checkpoint.prisma.io"><td><code>query.version</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.25</code></td><td><code>4.16.2</code></td></tr><tr data-field="query.check_if_update_available other checkpoint.prisma.io"><td><code>query.check_if_update_available</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>query</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>true</code></td></tr><tr data-field="query.information other checkpoint.prisma.io"><td><code>query.information</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>query</code></td><td><code>string</code></td><td><code>0.00</code></td><td><code></code></td></tr></tbody></table></div></div><script>(function(){var i=document.getElementById('field-filter');if(i){i.addEventListener('input',function(){var q=i.value.trim().toLowerCase();document.querySelectorAll('#field-tbody tr[data-field]').forEach(function(r){r.style.display=!q||r.dataset.field.indexOf(q)!==-1?'':'none';});});}})();</script>
+    <footer>Clean-room isolated captures with zero real user data. Generated by Glassbox (Rust).</footer>
+  </div>
+  <script>
+document.querySelectorAll('[data-set-view]').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var mode=btn.getAttribute('data-set-view');
+    document.documentElement.dataset.view=mode;
+    try{localStorage.setItem('glassbox-view',mode);}catch(e){}
+  });
+});
+</script>
+</body>
+</html>

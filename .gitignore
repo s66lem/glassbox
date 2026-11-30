@@ -1,0 +1,5 @@
+/target
+.glassbox-tmp/
+.site.lock
+.capture.lock
+*.log

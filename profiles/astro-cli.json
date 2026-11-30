@@ -1,0 +1,36 @@
+{
+  "slug": "astro-cli",
+  "name": "Astro CLI",
+  "kind": "cli",
+  "description": "Astro web framework CLI — clean-room telemetry X-Ray comparing v5.5.0 and v5.7.0.",
+  "homepage": "https://astro.build/",
+  "versions": [
+    {
+      "version": "5.5.0",
+      "npmPackage": "astro@5.5.0",
+      "bin": "astro"
+    },
+    {
+      "version": "5.7.0",
+      "npmPackage": "astro@5.7.0",
+      "bin": "astro"
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "info",
+      "args": ["info"],
+      "timeoutMs": 20000
+    },
+    {
+      "name": "build-minimal",
+      "args": ["build"],
+      "timeoutMs": 45000,
+      "fixtureFiles": {
+        "package.json": "{\"name\":\"glassbox-astro-fixture\",\"type\":\"module\"}\n",
+        "astro.config.mjs": "export default {};\n",
+        "src/pages/index.astro": "<html><body><h1>Glassbox Clean Room</h1></body></html>\n"
+      }
+    }
+  ]
+}

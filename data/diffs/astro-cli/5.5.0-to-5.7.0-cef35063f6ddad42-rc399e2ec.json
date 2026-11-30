@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-11-30T15:47:43.130852100+00:00",
+  "fromAppSlug": "astro-cli",
+  "fromAppName": "Astro CLI",
+  "appSlug": "astro-cli",
+  "appName": "Astro CLI",
+  "fromVersion": "5.5.0",
+  "toVersion": "5.7.0",
+  "verdict": "inconclusive",
+  "fromScore": 34,
+  "toScore": 34,
+  "headline": "Run failed or scenarios mismatched (5.5.0 -> 5.7.0) — no privacy conclusion",
+  "plainHeadline": "We couldn't fairly compare v5.5.0 and v5.7.0 because one of the tests hit an error.",
+  "highlights": [
+    "Parity check failed: v5.5.0: Scenario \"build-minimal\" exited with error code -1073740791.",
+    "Parity check failed: v5.7.0: Scenario \"build-minimal\" exited with error code 1."
+  ],
+  "plainHighlights": [
+    "One of the versions did not finish running properly during testing, so comparing them could be misleading."
+  ],
+  "domains": {
+    "added": [],
+    "removed": [],
+    "unchangedCount": 1
+  },
+  "endpoints": {
+    "added": [],
+    "removed": []
+  },
+  "fields": {
+    "added": [],
+    "removed": [],
+    "typeChanged": []
+  },
+  "volume": {
+    "fromRequests": 1,
+    "toRequests": 1,
+    "requestDelta": 0,
+    "requestDeltaPct": 0.0,
+    "fromBytes": 788,
+    "toBytes": 788,
+    "bytesDelta": 0,
+    "bytesDeltaPct": 0.0,
+    "cadenceSpike": false
+  }
+}

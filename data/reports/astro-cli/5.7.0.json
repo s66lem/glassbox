@@ -1,0 +1,709 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-11-30T15:47:42.888071900+00:00",
+  "runId": "astro-cli-5.7.0-3cccdf8c",
+  "appSlug": "astro-cli",
+  "appName": "Astro CLI",
+  "appKind": "cli",
+  "version": "5.7.0",
+  "capturedAt": "2026-11-30T02:36:47.615331900+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "proxyBackend": "builtin-rust-mitm",
+  "scenarios": [
+    {
+      "name": "info",
+      "command": "astro.cmd info",
+      "startedAt": "2026-11-30T02:36:38.048290400+00:00",
+      "durationMs": 2072,
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "name": "build-minimal",
+      "command": "astro.cmd build",
+      "startedAt": "2026-11-30T02:36:40.937578900+00:00",
+      "durationMs": 3845,
+      "exitCode": 1,
+      "timedOut": false
+    }
+  ],
+  "health": "degraded",
+  "healthNotes": [
+    "Scenario \"build-minimal\" exited with error code 1."
+  ],
+  "tlsBlockedHosts": [],
+  "summary": {
+    "totalRequests": 1,
+    "totalRequestBytes": 788,
+    "uniqueDomains": 1,
+    "telemetryDomains": 1,
+    "uniqueEndpoints": 1,
+    "uniqueFields": 27,
+    "telemetryStatus": "heavy",
+    "riskBreakdown": {
+      "user_identity": 0,
+      "device_fingerprint": 6,
+      "session_tracking": 2,
+      "usage_behavior": 3,
+      "environment_context": 8,
+      "network_metadata": 0,
+      "other": 8
+    }
+  },
+  "normalSummary": {
+    "gradeLabel": "Collects Hardware & Usage (Partial result)",
+    "gradeLevel": "concerning",
+    "privacyScore": 34,
+    "privacyGrade": "F",
+    "scoreProvisional": true,
+    "scoreBreakdown": [
+      "-24 Hardware fingerprint (6 fields)",
+      "-11 Tracking IDs (2 fields)",
+      "-9 Usage activity (3 fields)",
+      "-6 System/environment info (8 fields)",
+      "-8 Telemetry server (1)",
+      "-8 Partial capture (incomplete run)"
+    ],
+    "caughtLine": "Sent 1 message to 1 company (Astro).",
+    "bottomLine": "Astro CLI sends hardware fingerprint details, tracking IDs, and usage activity back to Astro by default. Note: part of the test exited early, so additional activity may not have been captured.",
+    "buckets": [
+      {
+        "title": "Personal Info",
+        "level": "safe",
+        "status": "None detected",
+        "details": "No emails, usernames, or personal file paths were sent."
+      },
+      {
+        "title": "Your Computer & Hardware",
+        "level": "concerning",
+        "status": "Hardware fingerprint sent",
+        "details": "Shares identifying hardware traits such as CPU model, memory size, or a unique machine signature."
+      },
+      {
+        "title": "Tracking IDs",
+        "level": "watch",
+        "status": "Uses tracking IDs",
+        "details": "Attaches an anonymous ID so multiple runs can be linked together over time."
+      },
+      {
+        "title": "What You Did",
+        "level": "watch",
+        "status": "Logs activity",
+        "details": "Reports which commands you ran and high-level project/configuration metadata."
+      }
+    ],
+    "whatYouCanDo": "Look for a telemetry or usage-sharing opt-out in the app's settings, or block these servers in your firewall if you prefer privacy."
+  },
+  "disclosures": [
+    {
+      "severity": "high",
+      "host": "telemetry.astro.build",
+      "vendor": "Astro",
+      "category": "telemetry",
+      "summary": "Sends device/machine fingerprint data (`meta.cpuCount`, `meta.cpuModel`, `meta.cpuSpeed`); persistent or session tracking IDs (`context.anonymousId`, `context.anonymousSessionId`); command and feature usage behavior (`context.anonymousProjectId`, `events[].eventName`, `events[].payload.cliCommand`); OS, runtime, and version context (`header.user-agent`, `meta.astroVersion`, `meta.ciName`) to telemetry.astro.build (Astro — Astro CLI usage telemetry) across 1 request (788 B body).",
+      "plainSummary": "Sent your computer's hardware details, a tracking ID, which commands you ran, and your operating system and app version to Astro for usage reporting (once).",
+      "fields": [
+        "meta.cpuCount",
+        "meta.cpuModel",
+        "meta.cpuSpeed",
+        "meta.isDocker",
+        "meta.isWSL",
+        "meta.memoryInMb",
+        "context.anonymousId",
+        "context.anonymousSessionId",
+        "context.anonymousProjectId",
+        "events[].eventName",
+        "events[].payload.cliCommand",
+        "header.user-agent"
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "host": "telemetry.astro.build",
+      "vendor": "Astro",
+      "category": "telemetry",
+      "purpose": "Astro CLI usage telemetry",
+      "known": true,
+      "requests": 1,
+      "requestBytes": 788,
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ],
+      "fieldCount": 27,
+      "categoriesPresent": [
+        "device_fingerprint",
+        "session_tracking",
+        "usage_behavior",
+        "environment_context",
+        "other"
+      ]
+    }
+  ],
+  "endpoints": [
+    {
+      "key": "POST https://telemetry.astro.build/api/v1/record",
+      "method": "POST",
+      "host": "telemetry.astro.build",
+      "path": "/api/v1/record",
+      "requests": 1,
+      "requestBytes": 788,
+      "formats": [
+        "json"
+      ],
+      "encodings": [
+        "identity"
+      ],
+      "scenarios": [
+        "build-minimal"
+      ],
+      "processes": [
+        "node.exe (pid 60692)"
+      ],
+      "fieldCount": 27
+    }
+  ],
+  "fields": [
+    {
+      "path": "meta.cpuCount",
+      "source": "body",
+      "types": [
+        "number"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "32"
+      ],
+      "maxEntropy": 0.0,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.cpuModel",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "AMD Ryzen 9 9950X3D 16-Core Processor          "
+      ],
+      "maxEntropy": 3.818,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.cpuSpeed",
+      "source": "body",
+      "types": [
+        "number"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "4300"
+      ],
+      "maxEntropy": 0.0,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.isDocker",
+      "source": "body",
+      "types": [
+        "boolean"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "false"
+      ],
+      "maxEntropy": 0.0,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.isWSL",
+      "source": "body",
+      "types": [
+        "boolean"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "false"
+      ],
+      "maxEntropy": 0.0,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.memoryInMb",
+      "source": "body",
+      "types": [
+        "number"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "65187"
+      ],
+      "maxEntropy": 0.0,
+      "category": "device_fingerprint",
+      "reason": "Collects hardware or virtualization fingerprinting traits",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "context.anonymousId",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "ab21b70acf3c4cfffdc75845995da170c4d0f7ac5076ad3dcca0c7f7f690e326"
+      ],
+      "maxEntropy": 3.758,
+      "category": "session_tracking",
+      "reason": "Transmits a persistent cross-run tracking identifier",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "context.anonymousSessionId",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "22367763be6ad090ca0a4aea67a7297887e7a065b32934abfac195f0d1a2f41b"
+      ],
+      "maxEntropy": 3.833,
+      "category": "session_tracking",
+      "reason": "High-entropy opaque token or identifier",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "context.anonymousProjectId",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "02d92d05635d25844a6bcd5abdda7306bd39dc3bc1b76fb3792f16314df12b80"
+      ],
+      "maxEntropy": 3.79,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].eventName",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "ASTRO_CLI_SESSION_STARTED"
+      ],
+      "maxEntropy": 3.399,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.cliCommand",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "build"
+      ],
+      "maxEntropy": 2.322,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "header.user-agent",
+      "source": "header",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "node"
+      ],
+      "maxEntropy": 2.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.astroVersion",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "5.7.0"
+      ],
+      "maxEntropy": 1.922,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.ciName",
+      "source": "body",
+      "types": [
+        "null"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "null"
+      ],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.isCI",
+      "source": "body",
+      "types": [
+        "boolean"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "false"
+      ],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.nodeVersion",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "24.19.0"
+      ],
+      "maxEntropy": 2.522,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.systemArchitecture",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "x64"
+      ],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.systemPlatform",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "win32"
+      ],
+      "maxEntropy": 2.322,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.systemRelease",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "10.0.26300"
+      ],
+      "maxEntropy": 2.322,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "context.isGit",
+      "source": "body",
+      "types": [
+        "boolean"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "false"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.build",
+      "source": "body",
+      "types": [
+        "empty_object"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "{}"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.experimental",
+      "source": "body",
+      "types": [
+        "empty_object"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "{}"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.image",
+      "source": "body",
+      "types": [
+        "empty_object"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "{}"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.legacy",
+      "source": "body",
+      "types": [
+        "empty_object"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "{}"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.markdown",
+      "source": "body",
+      "types": [
+        "empty_object"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "{}"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "events[].payload.config.server",
+      "source": "body",
+      "types": [
+        "boolean"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "true"
+      ],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    },
+    {
+      "path": "meta.viteVersion",
+      "source": "body",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "6.4.6"
+      ],
+      "maxEntropy": 1.522,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "telemetry.astro.build"
+      ],
+      "endpoints": [
+        "POST https://telemetry.astro.build/api/v1/record"
+      ]
+    }
+  ]
+}

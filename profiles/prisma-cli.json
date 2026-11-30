@@ -1,0 +1,39 @@
+{
+  "slug": "prisma-cli",
+  "name": "Prisma CLI",
+  "kind": "cli",
+  "description": "Prisma ORM command-line tool — clean-room telemetry X-Ray comparing v4.16.2, v5.22.0, and v6.6.0.",
+  "homepage": "https://www.prisma.io/",
+  "versions": [
+    {
+      "version": "4.16.2",
+      "npmPackage": "prisma@4.16.2",
+      "bin": "prisma"
+    },
+    {
+      "version": "5.22.0",
+      "npmPackage": "prisma@5.22.0",
+      "bin": "prisma"
+    },
+    {
+      "version": "6.6.0",
+      "npmPackage": "prisma@6.6.0",
+      "bin": "prisma"
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "version-check",
+      "args": ["--version"],
+      "timeoutMs": 20000
+    },
+    {
+      "name": "validate-schema",
+      "args": ["validate"],
+      "timeoutMs": 25000,
+      "fixtureFiles": {
+        "prisma/schema.prisma": "datasource db {\n  provider = \"sqlite\"\n  url      = \"file:./dev.db\"\n}\n\ngenerator client {\n  provider = \"prisma-client-js\"\n}\n\nmodel User {\n  id    Int    @id @default(autoincrement())\n  email String @unique\n}\n"
+      }
+    }
+  ]
+}

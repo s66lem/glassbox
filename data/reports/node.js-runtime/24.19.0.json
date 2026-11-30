@@ -1,0 +1,87 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-11-30T15:47:42.926109200+00:00",
+  "runId": "node.js-runtime-24.19.0-f7085a3d",
+  "appSlug": "node.js-runtime",
+  "appName": "Node.js Runtime",
+  "appKind": "cli",
+  "version": "24.19.0",
+  "capturedAt": "2026-11-30T04:19:41.318731+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "proxyBackend": "builtin-rust-mitm",
+  "scenarios": [
+    {
+      "name": "audit",
+      "command": "node -v",
+      "startedAt": "2026-11-30T04:19:40.517153600+00:00",
+      "durationMs": 44,
+      "exitCode": 0,
+      "timedOut": false
+    }
+  ],
+  "health": "ok",
+  "healthNotes": [],
+  "tlsBlockedHosts": [],
+  "summary": {
+    "totalRequests": 0,
+    "totalRequestBytes": 0,
+    "uniqueDomains": 0,
+    "telemetryDomains": 0,
+    "uniqueEndpoints": 0,
+    "uniqueFields": 0,
+    "telemetryStatus": "silent",
+    "riskBreakdown": {
+      "user_identity": 0,
+      "device_fingerprint": 0,
+      "session_tracking": 0,
+      "usage_behavior": 0,
+      "environment_context": 0,
+      "network_metadata": 0,
+      "other": 0
+    }
+  },
+  "normalSummary": {
+    "gradeLabel": "Quiet",
+    "gradeLevel": "safe",
+    "privacyScore": 100,
+    "privacyGrade": "A",
+    "scoreProvisional": false,
+    "scoreBreakdown": [
+      "No outbound network activity detected"
+    ],
+    "caughtLine": "Sent 0 messages — stayed completely offline.",
+    "bottomLine": "Node.js Runtime did not contact any external servers during clean-room testing.",
+    "buckets": [
+      {
+        "title": "Personal Info",
+        "level": "safe",
+        "status": "None detected",
+        "details": "No emails, usernames, or personal file paths were sent."
+      },
+      {
+        "title": "Your Computer & Hardware",
+        "level": "safe",
+        "status": "Not sent",
+        "details": "Did not send computer or operating system details."
+      },
+      {
+        "title": "Tracking IDs",
+        "level": "safe",
+        "status": "None detected",
+        "details": "Did not attach any persistent or session tracking IDs."
+      },
+      {
+        "title": "What You Did",
+        "level": "safe",
+        "status": "Not logged",
+        "details": "Did not report which commands or actions you ran."
+      }
+    ],
+    "whatYouCanDo": "No action needed — this version stayed completely offline during our check."
+  },
+  "disclosures": [],
+  "domains": [],
+  "endpoints": [],
+  "fields": []
+}

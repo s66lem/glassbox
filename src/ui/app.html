@@ -1,0 +1,1963 @@
+<!doctype html>
+<html lang="en" data-view="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Glassbox</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <script>try{var v=localStorage.getItem('glassbox-view');if(v==='tech'||v==='normal'){document.documentElement.dataset.view=v;}}catch(e){}</script>
+  <style>
+    :root {
+      --bg: #09090b;
+      --sidebar: #0d0d10;
+      --surface: #121216;
+      --surface-hover: #18181d;
+      --surface-active: #1f1f26;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #f4f4f5;
+      --text-secondary: #a1a1aa;
+      --text-muted: #71717a;
+      --green: #22c55e;
+      --amber: #eab308;
+      --red: #ef4444;
+      --blue: #60a5fa;
+      --font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+      --font-mono: "Cascadia Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    :focus-visible { outline: 2px solid rgba(96, 165, 250, 0.55); outline-offset: 1px; }
+    .text-danger { color: #fca5a5; }
+    .text-safe { color: #86efac; }
+    .text-info { color: #93c5fd; }
+    .text-warn { color: #fde047; }
+    .callout-danger { border-color: rgba(239, 68, 68, 0.35); }
+    .callout-warn { border-color: rgba(234, 179, 8, 0.32); }
+    .sb-shortcut-btn {
+      appearance: none; border: 0; background: transparent; color: var(--text-muted);
+      font-family: var(--font-sans); font-size: 11px; cursor: pointer; padding: 2px 4px; border-radius: 4px;
+    }
+    .sb-shortcut-btn:hover { color: var(--text-secondary); background: var(--surface-hover); }
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    html[data-view="normal"] .view-tech { display: none !important; }
+    html[data-view="tech"] .view-normal { display: none !important; }
+    code, pre, .mono { font-family: var(--font-mono); font-size: 12px; }
+
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+
+    /* Invisible edge resize handles for frameless desktop window (disabled when maximized, clear of caption buttons) */
+    .resize-edge { position: fixed; z-index: 90; display: none; }
+    html.is-desktop:not(.is-max) .resize-edge { display: block; }
+    .re-n  { top: 0; left: 7px; right: 144px; height: 4px; cursor: ns-resize; }
+    .re-s  { bottom: 0; left: 7px; right: 7px; height: 4px; cursor: ns-resize; }
+    .re-w  { left: 0; top: 7px; bottom: 7px; width: 4px; cursor: ew-resize; }
+    .re-e  { right: 0; top: 38px; bottom: 7px; width: 4px; cursor: ew-resize; }
+    .re-nw { top: 0; left: 0; width: 7px; height: 7px; cursor: nwse-resize; }
+    .re-sw { bottom: 0; left: 0; width: 7px; height: 7px; cursor: nesw-resize; }
+    .re-se { bottom: 0; right: 0; width: 7px; height: 7px; cursor: nwse-resize; }
+
+    /* App frame */
+    .app-frame {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Integrated custom titlebar */
+    .titlebar {
+      height: 38px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+      padding-left: 14px;
+    }
+    .tb-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      height: 100%;
+      flex: 1;
+    }
+    .tb-logo {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 12.5px;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .tb-logo img { width: 17px; height: 17px; border-radius: 4px; }
+    .tb-sep { color: var(--text-muted); font-size: 12px; }
+    .tb-crumb {
+      color: var(--text-secondary);
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tb-drag { flex: 1; height: 100%; }
+
+    .tb-right {
+      display: flex;
+      align-items: center;
+      height: 100%;
+    }
+
+    /* Plain / Technical segmented control */
+    .mode-switch {
+      display: inline-flex;
+      align-items: center;
+      background: #09090b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      margin-right: 10px;
+    }
+    .mode-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: color 0.1s, background 0.1s;
+    }
+    .mode-btn:hover { color: var(--text-secondary); }
+    html[data-view="normal"] .mode-btn[data-set-view="normal"],
+    html[data-view="tech"] .mode-btn[data-set-view="tech"] {
+      background: #27272a;
+      color: #fafafa;
+    }
+
+    /* Native Windows 11 window controls */
+    .win-controls { display: none; height: 100%; position: relative; z-index: 120; }
+    html.is-desktop .win-controls { display: flex; }
+    .win-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      width: 46px;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.08s, color 0.08s;
+    }
+    html.is-unfocused .win-btn { color: var(--text-muted); }
+    .win-btn:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+    h1:focus { outline: none; }
+    .win-btn:active { background: rgba(255,255,255,0.04); }
+    .win-btn.close:hover { background: #c42b1c; color: #fff; }
+    .win-btn.close:active { background: rgba(196,43,28,0.88); color: #fff; }
+    .win-btn svg { width: 11px; height: 11px; stroke: currentColor; stroke-width: 1.25; fill: none; }
+    .icon-restore { display: none; }
+    html.is-max .icon-max { display: none; }
+    html.is-max .icon-restore { display: block; }
+
+    /* Two-pane workspace */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+
+    /* Left Sidebar */
+    aside.sidebar {
+      width: 244px;
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .sb-top { padding: 12px 12px 8px; }
+    .btn-primary {
+      appearance: none;
+      border: 0;
+      background: #f4f4f5;
+      color: #09090b;
+      font-family: var(--font-sans);
+      font-weight: 600;
+      font-size: 12.5px;
+      padding: 7px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.12s;
+    }
+    .btn-primary:hover { background: #ffffff; }
+    .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-full { width: 100%; }
+
+    .btn-secondary {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-weight: 500;
+      font-size: 12px;
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn-secondary:hover { background: var(--surface-hover); border-color: rgba(255,255,255,0.22); }
+    .btn-secondary:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .sb-scroll { flex: 1; overflow-y: auto; padding: 6px 8px 12px; }
+    .sb-section {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 10px 8px 4px;
+      letter-spacing: 0.02em;
+    }
+    .sb-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 500;
+      transition: background 0.1s, color 0.1s;
+    }
+    .sb-item:hover { background: var(--surface-hover); color: var(--text); }
+    .sb-item.active { background: var(--surface-active); color: var(--text); }
+    .sb-item.disabled { opacity: 0.4; pointer-events: none; }
+    .sb-item-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .sb-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sb-item-meta { color: var(--text-muted); font-size: 11px; font-family: var(--font-mono); flex-shrink: 0; }
+
+    .sb-footer {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Status dots & clean subtle tags */
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .dot-safe { background: var(--green); }
+    .dot-watch { background: var(--amber); }
+    .dot-concerning { background: var(--red); }
+    .dot-info { background: var(--blue); }
+    .dot-muted { background: #52525b; }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .tag-safe { color: #86efac; border-color: rgba(34, 197, 94, 0.24); background: rgba(34, 197, 94, 0.08); }
+    .tag-watch { color: #fde047; border-color: rgba(234, 179, 8, 0.24); background: rgba(234, 179, 8, 0.08); }
+    .tag-concerning { color: #fca5a5; border-color: rgba(239, 68, 68, 0.25); background: rgba(239, 68, 68, 0.08); }
+    .tag-info { color: #93c5fd; border-color: rgba(96, 165, 250, 0.24); background: rgba(96, 165, 250, 0.08); }
+
+    /* Main content pane */
+    main.content {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 24px 32px 48px;
+      background: var(--bg);
+    }
+    .page-wrap { max-width: 960px; }
+
+    .page-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+    .sub { color: var(--text-secondary); font-size: 12.5px; margin: 3px 0 0; }
+    .sec-head {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin: 24px 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Version pill tabs inside an app inspector */
+    .ver-tabs {
+      display: inline-flex;
+      gap: 4px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .ver-tab {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .ver-tab:hover { background: var(--surface-hover); color: var(--text); }
+    .ver-tab.active { background: var(--surface-active); border-color: var(--border-strong); color: var(--text); }
+
+    /* Clean hairline metric strip */
+    .metric-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .metric-cell {
+      padding: 13px 16px;
+      border-right: 1px solid var(--border);
+    }
+    .metric-cell:last-child { border-right: none; }
+    .metric-label { font-size: 11px; color: var(--text-muted); margin-bottom: 3px; }
+    .metric-val { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+    .metric-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+
+    /* Clean list panel (replaces noisy card walls) */
+    .panel {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .list-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .list-row:last-child { border-bottom: none; }
+    .list-row.clickable { cursor: pointer; transition: background 0.1s; }
+    .list-row.clickable:hover { background: var(--surface-hover); }
+    .row-title { font-weight: 500; color: var(--text); font-size: 13px; }
+    .row-desc { color: var(--text-secondary); font-size: 12.5px; margin-top: 2px; }
+
+    /* Verdict callout */
+    .callout {
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      margin-bottom: 16px;
+    }
+    .callout-title { font-size: 14.5px; font-weight: 600; color: var(--text); }
+    .callout-body { color: var(--text-secondary); font-size: 12.5px; margin-top: 4px; }
+    .score-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 2px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: rgba(255,255,255,0.03);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .score-pill.score-a { border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.10); color: #86efac; }
+    .score-pill.score-b { border-color: rgba(96,165,250,0.35); background: rgba(96,165,250,0.10); color: #93c5fd; }
+    .score-pill.score-c { border-color: rgba(234,179,8,0.35); background: rgba(234,179,8,0.10); color: #fde047; }
+    .score-pill.score-d, .score-pill.score-f { border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.10); color: #fca5a5; }
+    .score-pill.score-na { border-color: var(--border); color: var(--text-muted); }
+    .score-pill-lg { font-size: 12.5px; padding: 3px 9px; }
+    .row-badges { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+    .score-reasons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .score-reason {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      background: rgba(255,255,255,0.035);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 7px;
+    }
+
+    /* Dense engineer tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      text-align: left;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: rgba(255,255,255,0.015);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr.clickable-row { cursor: pointer; }
+    tr.clickable-row:hover td { background: var(--surface-hover); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+    /* Form inputs */
+    input[type="text"], input[type="search"], input[type="number"], select {
+      background: #09090b;
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+    }
+    input:focus, select:focus { border-color: rgba(255,255,255,0.35); }
+    label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-secondary); }
+    .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .input-row { display: flex; gap: 8px; }
+    .input-row input { flex: 1; min-width: 0; }
+    details.adv { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+    details.adv summary { cursor: pointer; font-size: 12px; color: var(--text-muted); user-select: none; }
+    details.adv summary:hover { color: var(--text-secondary); }
+
+    /* Job status bar */
+    .job-bar {
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 12px 15px;
+      margin-bottom: 18px;
+    }
+    .live-feed {
+      margin-top: 10px;
+      max-height: 140px;
+      overflow-y: auto;
+      background: #09090b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .live-line {
+      display: flex;
+      gap: 10px;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.04);
+    }
+    .live-line:last-child { border-bottom: none; }
+
+    /* Slide-over Raw Packet Drawer */
+    .drawer-bg {
+      position: fixed;
+      inset: 38px 0 0 0;
+      background: rgba(0, 0, 0, 0.55);
+      z-index: 50;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .drawer {
+      width: min(640px, 92vw);
+      height: 100%;
+      overflow-y: auto;
+      background: #0d0d10;
+      border-left: 1px solid var(--border-strong);
+      padding: 20px 22px;
+    }
+    pre {
+      background: #09090b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      overflow: auto;
+      max-height: 260px;
+      margin: 6px 0 0;
+      color: #d4d4d8;
+    }
+
+    .diff-add { color: #f87171; font-weight: 500; }
+    .diff-rem { color: #4ade80; font-weight: 500; }
+    .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .link { color: var(--text); text-decoration: underline; text-decoration-color: rgba(255,255,255,0.28); cursor: pointer; }
+    .link:hover { text-decoration-color: var(--text); }
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      right: 20px;
+      z-index: 70;
+      background: #18181b;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .drop-zone {
+      border: 1px dashed var(--border-strong);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      color: var(--text-secondary);
+      font-size: 12px;
+      background: rgba(255,255,255,0.015);
+    }
+  </style>
+</head>
+<body>
+  <!-- Frameless resize handles -->
+  <div class="resize-edge re-n" data-resize="n"></div>
+  <div class="resize-edge re-s" data-resize="s"></div>
+  <div class="resize-edge re-w" data-resize="w"></div>
+  <div class="resize-edge re-e" data-resize="e"></div>
+  <div class="resize-edge re-nw" data-resize="nw"></div>
+  <div class="resize-edge re-sw" data-resize="sw"></div>
+  <div class="resize-edge re-se" data-resize="se"></div>
+
+  <div class="app-frame">
+    <!-- Integrated Custom Desktop Titlebar -->
+    <header class="titlebar" id="titlebar">
+      <div class="tb-left">
+        <div class="tb-logo" id="nav-home" tabindex="0" role="link" aria-label="Glassbox Home">
+          <img src="/icon.svg" alt="">
+          <span>Glassbox</span>
+        </div>
+        <span class="tb-sep">/</span>
+        <span class="tb-crumb" id="tb-crumb">Overview</span>
+        <div class="tb-drag" id="tb-drag"></div>
+      </div>
+      <div class="tb-right">
+        <div class="mode-switch" role="group" aria-label="View mode">
+          <button type="button" class="mode-btn" data-set-view="normal" aria-pressed="true">Plain</button>
+          <button type="button" class="mode-btn" data-set-view="tech" aria-pressed="false">Technical</button>
+        </div>
+        <div class="win-controls">
+          <button type="button" class="win-btn" id="win-min" title="Minimize">
+            <svg viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+          </button>
+          <button type="button" class="win-btn" id="win-max" title="Maximize">
+            <svg class="icon-max" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="0.6"/></svg>
+            <svg class="icon-restore" viewBox="0 0 12 12"><rect x="1.8" y="3.4" width="6.8" height="6.8" rx="0.5"/><path d="M3.8 3.4V2h6.2v6.2H8.6"/></svg>
+          </button>
+          <button type="button" class="win-btn close" id="win-close" title="Close">
+            <svg viewBox="0 0 12 12"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sb-top">
+          <button class="btn-primary btn-full" id="sb-new-check">+ Check app</button>
+        </div>
+        <div class="sb-scroll" id="sidebar-list"></div>
+        <div class="sb-footer">
+          <span>Isolated profile</span>
+          <button type="button" class="sb-shortcut-btn" id="btn-shortcuts" title="T: Plain/Technical · N: Check app · /: Search · Esc: Back">Shortcuts</button>
+        </div>
+      </aside>
+
+      <main class="content">
+        <div class="page-wrap">
+          <div id="inline-err"></div>
+          <div id="job-area"></div>
+          <div id="app"><div class="callout"><div class="callout-body">Loading...</div></div></div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="drawer-host"></div>
+  <div id="toast-host"></div>
+
+  <script>
+  (function () {
+    let TOKEN = window.__GLASSBOX_TOKEN || "__GLASSBOX_TOKEN__";
+    if (!TOKEN || TOKEN === "__GLASSBOX_TOKEN__") {
+      const m = location.hash.match(/^#token=([a-f0-9]+)$/i);
+      if (m) {
+        TOKEN = m[1];
+        try { sessionStorage.setItem("glassbox-token", TOKEN); } catch (e) {}
+        history.replaceState(null, "", "#/overview");
+      } else {
+        try { TOKEN = sessionStorage.getItem("glassbox-token") || ""; } catch (e) { TOKEN = ""; }
+      }
+    }
+    const IS_DESKTOP = Boolean(
+      (window.ipc && typeof window.ipc.postMessage === "function") ||
+      (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") ||
+      location.search.includes("desktop=1")
+    );
+    if (IS_DESKTOP) document.documentElement.classList.add("is-desktop");
+
+    function sendWindowCmd(msg) {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(msg);
+      } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage(msg);
+      }
+    }
+
+    window.__glassboxSetMax = function (isMax) {
+      document.documentElement.classList.toggle("is-max", Boolean(isMax));
+      const maxBtn = document.getElementById("win-max");
+      if (maxBtn) maxBtn.title = isMax ? "Restore" : "Maximize";
+    };
+    window.__glassboxSetFocus = function (focused) {
+      document.documentElement.classList.toggle("is-unfocused", !focused);
+    };
+
+    // Entire titlebar drags, double-click maximizes, and right-click opens native Windows system menu
+    const titlebar = document.getElementById("titlebar");
+    titlebar.addEventListener("mousedown", (e) => {
+      if (!IS_DESKTOP || e.button !== 0) return;
+      if (e.target.closest("button, a, input, select, .tb-logo, .mode-switch, .win-controls")) return;
+      e.preventDefault();
+      if (e.detail === 2) sendWindowCmd("toggle_maximize");
+      else sendWindowCmd("drag");
+    });
+    titlebar.addEventListener("contextmenu", (e) => {
+      if (!IS_DESKTOP) return;
+      if (e.target.closest("input, textarea, select")) return;
+      e.preventDefault();
+      sendWindowCmd("system_menu_cursor");
+    });
+    document.getElementById("win-min").onclick = () => sendWindowCmd("minimize");
+    document.getElementById("win-max").onclick = () => sendWindowCmd("toggle_maximize");
+    document.getElementById("win-close").onclick = () => sendWindowCmd("close");
+    document.querySelectorAll(".resize-edge").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        if (e.button === 0) {
+          e.preventDefault();
+          sendWindowCmd("resize:" + el.dataset.resize);
+        }
+      });
+    });
+    if (IS_DESKTOP) sendWindowCmd("sync_state");
+
+    const state = {
+      reports: [],
+      diffs: [],
+      profiles: [],
+      jobs: [],
+      nativePicker: false,
+      activeJobId: null,
+      prefillCmd: "",
+      drawerOpen: false,
+      drawerRecords: [],
+      drawerTitle: "",
+      drawerFilter: "",
+    };
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+    function fmtBytes(n) {
+      if (n < 1024) return n + " B";
+      if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+      return (n / 1048576).toFixed(2) + " MB";
+    }
+    function plainCategory(c) {
+      const m = {
+        telemetry: "Usage reporting",
+        analytics: "Analytics",
+        crash_reporting: "Crash reports",
+        feature_flags: "Experiments",
+        update_check: "Update check",
+        registry: "Package lookup",
+        auth_or_api: "Account / API",
+        unknown: "External server"
+      };
+      return m[c] || "External server";
+    }
+    function levelDot(l) {
+      if (l === "safe") return "dot-safe";
+      if (l === "watch") return "dot-watch";
+      if (l === "concerning") return "dot-concerning";
+      return "dot-muted";
+    }
+    function levelTag(l) {
+      if (l === "safe") return "tag-safe";
+      if (l === "watch") return "tag-watch";
+      if (l === "concerning") return "tag-concerning";
+      return "";
+    }
+    function verdictDot(v) {
+      if (v === "clean" || v === "improved") return "dot-safe";
+      if (v === "unchanged" || v === "minor_change") return "dot-info";
+      if (v === "notable_increase") return "dot-watch";
+      if (v === "privacy_regression") return "dot-concerning";
+      return "dot-muted";
+    }
+    function verdictTag(v) {
+      if (v === "clean" || v === "improved") return "tag-safe";
+      if (v === "unchanged" || v === "minor_change") return "tag-info";
+      if (v === "notable_increase") return "tag-watch";
+      if (v === "privacy_regression") return "tag-concerning";
+      return "";
+    }
+    function plainVerdict(v) {
+      const m = {
+        inconclusive: "Could not compare",
+        clean: "Quiet",
+        unchanged: "No change",
+        improved: "Less data sent",
+        minor_change: "Small change",
+        notable_increase: "More data sent",
+        privacy_regression: "New tracking"
+      };
+      return m[v] || v;
+    }
+    function catTag(c) {
+      if (c === "user_identity" || c === "device_fingerprint") return "tag-concerning";
+      if (c === "session_tracking") return "tag-watch";
+      if (c === "usage_behavior" || c === "environment_context") return "tag-info";
+      return "";
+    }
+    function healthTag(h) {
+      if (h === "ok") return "tag-safe";
+      if (h === "degraded") return "tag-watch";
+      return "tag-concerning";
+    }
+    function telemetryStatusTag(s) {
+      if (s === "silent") return "tag-safe";
+      if (s === "minimal") return "tag-info";
+      if (s === "incomplete" || s === "active") return "tag-watch";
+      return "tag-concerning";
+    }
+    function scoreClass(score) {
+      if (typeof score !== "number") return "score-na";
+      if (score >= 90) return "score-a";
+      if (score >= 75) return "score-b";
+      if (score >= 55) return "score-c";
+      if (score >= 35) return "score-d";
+      return "score-f";
+    }
+    function scorePillHtml(ns, large) {
+      const clsLg = large ? " score-pill-lg" : "";
+      if (ns && typeof ns.privacyScore === "number") {
+        const star = ns.scoreProvisional ? "*" : "";
+        const grade = ns.privacyGrade ? ` · ${esc(ns.privacyGrade)}` : "";
+        const tip = ns.scoreProvisional
+          ? "Provisional privacy score (partial or blocked capture)"
+          : "Privacy score (0–100, higher is better)";
+        return `<span class="score-pill ${scoreClass(ns.privacyScore)}${clsLg}" title="${tip}">${ns.privacyScore}${star}/100${grade}</span>`;
+      }
+      return `<span class="score-pill score-na${clsLg}" title="Score withheld (incomplete or failed capture)">—/100</span>`;
+    }
+    function scoreCompact(ns) {
+      if (ns && typeof ns.privacyScore === "number") {
+        return `${ns.privacyScore}${ns.scoreProvisional ? "*" : ""}`;
+      }
+      return "—";
+    }
+    function diffScorePillHtml(d) {
+      if (d.verdict === "inconclusive" || typeof d.fromScore !== "number" || typeof d.toScore !== "number") return "";
+      const delta = typeof d.scoreDelta === "number" ? d.scoreDelta : (d.toScore - d.fromScore);
+      const cls = delta > 0 ? "score-a" : (delta < 0 ? "score-f" : "score-b");
+      const sign = delta > 0 ? `+${delta}` : `${delta}`;
+      return `<span class="score-pill ${cls}" title="Privacy score change">${d.fromScore} → ${d.toScore} (${sign})</span>`;
+    }
+    function splitShellArgs(raw) {
+      const out = [];
+      let cur = "", quote = null;
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (quote) {
+          if (ch === quote) quote = null; else cur += ch;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (/\s/.test(ch)) {
+          if (cur) { out.push(cur); cur = ""; }
+        } else cur += ch;
+      }
+      if (cur) out.push(cur);
+      return out;
+    }
+
+    function groupedApps() {
+      const map = new Map();
+      for (const r of state.reports) {
+        if (!map.has(r.appSlug)) {
+          map.set(r.appSlug, { slug: r.appSlug, name: r.appName, kind: r.appKind, versions: [] });
+        }
+        map.get(r.appSlug).versions.push(r);
+      }
+      return Array.from(map.values());
+    }
+
+    function bindActivate(el, fn) {
+      if (!el) return;
+      el.onclick = fn;
+      el.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          fn();
+        }
+      };
+    }
+
+    function showToast(msg) {
+      const host = document.getElementById("toast-host");
+      host.innerHTML = `<div class="toast" role="status" aria-live="polite">${esc(msg)}</div>`;
+      setTimeout(() => { host.innerHTML = ""; }, 2000);
+    }
+    function showError(msg) {
+      const el = document.getElementById("inline-err");
+      if (!msg) { el.innerHTML = ""; return; }
+      el.innerHTML = `<div class="callout callout-danger"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;"><span class="text-danger">${esc(msg)}</span><button type="button" class="btn-secondary" id="btn-dismiss-err">Dismiss</button></div></div>`;
+      const dbtn = document.getElementById("btn-dismiss-err");
+      if (dbtn) dbtn.onclick = () => showError("");
+    }
+    async function copyText(text, label) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied " + label);
+      } catch {
+        showError("Clipboard copy failed.");
+      }
+    }
+
+    function encodeAttrTuple(...vals) { return esc(JSON.stringify(vals)); }
+    function decodeAttrTuple(raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+      return [];
+    }
+    function reportDataAttr(slug, version) { return encodeAttrTuple(slug, version); }
+    function diffFromSlug(d) { return d.fromAppSlug || d.appSlug; }
+    function diffFromName(d) { return d.fromAppName || d.appName; }
+    function isCrossAppDiff(d) { return diffFromSlug(d) !== d.appSlug; }
+    function diffDataAttr(d) { return encodeAttrTuple(diffFromSlug(d), d.fromVersion, d.appSlug, d.toVersion); }
+    function diffRouteHash(d) {
+      const fSlug = diffFromSlug(d);
+      if (fSlug !== d.appSlug) {
+        return `#/diff/${encodeURIComponent(fSlug)}/${encodeURIComponent(d.fromVersion)}/${encodeURIComponent(d.appSlug)}/${encodeURIComponent(d.toVersion)}`;
+      }
+      return `#/diff/${encodeURIComponent(d.appSlug)}/${encodeURIComponent(d.fromVersion)}/${encodeURIComponent(d.toVersion)}`;
+    }
+    function diffTitleHtml(d) {
+      if (isCrossAppDiff(d)) {
+        return `<span class="row-title">${esc(diffFromName(d))} <span class="mono" style="color:var(--text-muted);">v${esc(d.fromVersion)}</span> → ${esc(d.appName)} <span class="mono" style="color:var(--text-muted);">v${esc(d.toVersion)}</span></span>`;
+      }
+      return `<span class="row-title">${esc(d.appName)}</span><span class="mono" style="color:var(--text-muted);">v${esc(d.fromVersion)} → v${esc(d.toVersion)}</span>`;
+    }
+    function findDiff(fromSlug, fromV, toSlug, toV) {
+      return state.diffs.find((x) => diffFromSlug(x) === fromSlug && x.fromVersion === fromV && x.appSlug === toSlug && x.toVersion === toV);
+    }
+
+    function safeDecodePart(p) {
+      try { return decodeURIComponent(p); } catch { return p; }
+    }
+    function parseHash() {
+      const h = (location.hash || "#/overview").replace(/^#\/?/, "");
+      const parts = h.split("/").map(safeDecodePart);
+      if (parts[0] === "report" && parts[1] && parts[2]) return { page: "report", slug: parts[1], version: parts[2] };
+      if (parts[0] === "diff" && parts[1] && parts[2] && parts[3] && parts[4]) {
+        return { page: "diff", fromSlug: parts[1], fromVersion: parts[2], toSlug: parts[3], toVersion: parts[4] };
+      }
+      if (parts[0] === "diff" && parts[1] && parts[2] && parts[3]) {
+        return { page: "diff", fromSlug: parts[1], fromVersion: parts[2], toSlug: parts[1], toVersion: parts[3] };
+      }
+      if (parts[0] === "diffs") return { page: "diffs" };
+      if (parts[0] === "audit") return { page: "audit" };
+      if (parts[0] === "compare") return { page: "compare" };
+      return { page: "overview" };
+    }
+    function go(hash) {
+      if (location.hash === hash) render();
+      else location.hash = hash;
+    }
+    window.addEventListener("hashchange", () => { closeDrawer(); render(); });
+
+    window.__glassboxFileDropped = function(filePath) {
+      state.prefillCmd = filePath;
+      go("#/audit");
+      setTimeout(() => {
+        const inp = document.getElementById("f-cmd");
+        if (inp) { inp.value = filePath; inp.focus(); }
+        showToast("Loaded app path");
+      }, 30);
+    };
+
+    window.__glassboxFilePicked = function (pickedPath) {
+      const browseBtn = document.getElementById("btn-browse");
+      if (browseBtn) browseBtn.disabled = false;
+      if (pickedPath) {
+        state.prefillCmd = pickedPath;
+        const inp = document.getElementById("f-cmd");
+        if (inp) inp.value = pickedPath;
+      }
+    };
+
+    async function apiGet(path) {
+      const headers = TOKEN ? { "X-Glassbox-Token": TOKEN } : {};
+      const res = await fetch(path, { headers });
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }
+    async function apiPost(path, body) {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Glassbox-Token": TOKEN },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }
+
+    async function loadState() {
+      try {
+        showError("");
+        const data = await apiGet("/api/state");
+        state.reports = data.reports || [];
+        state.diffs = data.diffs || [];
+        state.profiles = data.profiles || [];
+        state.jobs = data.jobs || [];
+        state.nativePicker = Boolean(data.nativePicker);
+        renderJobs();
+        render();
+      } catch (err) {
+        document.getElementById("app").innerHTML = `<div class="callout">
+          <div class="callout-title">Failed to load data</div>
+          <div class="callout-body">${esc(err.message)}</div>
+          <div style="margin-top:12px;"><button type="button" class="btn-primary" id="btn-retry-load">Retry</button></div>
+        </div>`;
+        const rbtn = document.getElementById("btn-retry-load");
+        if (rbtn) rbtn.onclick = () => loadState();
+      }
+    }
+
+    function renderSidebar(route) {
+      const groups = groupedApps();
+      const appsHtml = groups.length ? groups.map((g) => {
+        const latest = g.versions[0];
+        const isActive = route.page === "report" && route.slug === g.slug;
+        const dot = levelDot(latest.normalSummary?.gradeLevel);
+        return `<div class="sb-item ${isActive ? "active" : ""}" tabindex="0" role="link" data-open-report="${reportDataAttr(g.slug, latest.version)}">
+          <div class="sb-item-left">
+            <span class="dot ${dot}"></span>
+            <span class="sb-item-name">${esc(g.name)}</span>
+          </div>
+          <span class="sb-item-meta mono">${esc(scoreCompact(latest.normalSummary))}</span>
+        </div>`;
+      }).join("") : `<div style="padding:6px 8px;color:var(--text-muted);font-size:12px;">No apps checked</div>`;
+
+      const compareDisabled = state.reports.length < 2;
+      document.getElementById("sidebar-list").innerHTML = `
+        <div class="sb-section">Workspace</div>
+        <div class="sb-item ${route.page === "overview" ? "active" : ""}" tabindex="0" role="link" data-nav="#/overview">
+          <div class="sb-item-left"><span class="sb-item-name">All Apps</span></div>
+          <span class="sb-item-meta">${groups.length}</span>
+        </div>
+        <div class="sb-item ${route.page === "diffs" || route.page === "diff" ? "active" : ""}" tabindex="0" role="link" data-nav="#/diffs">
+          <div class="sb-item-left"><span class="sb-item-name">Version Diffs</span></div>
+          <span class="sb-item-meta">${state.diffs.length}</span>
+        </div>
+        <div class="sb-item ${route.page === "compare" ? "active" : ""} ${compareDisabled ? "disabled" : ""}" ${compareDisabled ? 'aria-disabled="true"' : 'tabindex="0" role="link" data-nav="#/compare"'}>
+          <div class="sb-item-left"><span class="sb-item-name">Compare</span></div>
+        </div>
+        <div class="sb-section">Apps</div>
+        ${appsHtml}
+      `;
+
+      document.querySelectorAll("#sidebar-list [data-nav]").forEach((el) => {
+        bindActivate(el, () => go(el.dataset.nav));
+      });
+      document.querySelectorAll("#sidebar-list [data-open-report]").forEach((el) => {
+        bindActivate(el, () => {
+          const [slug, version] = decodeAttrTuple(el.dataset.openReport);
+          if (slug && version) go(`#/report/${encodeURIComponent(slug)}/${encodeURIComponent(version)}`);
+        });
+      });
+    }
+
+    function renderJobs() {
+      const area = document.getElementById("job-area");
+      const active = state.jobs.filter((j) => j.status === "running" || j.id === state.activeJobId).slice(-2);
+      if (!active.length) { area.innerHTML = ""; return; }
+      area.innerHTML = active.map((j) => {
+        const tagCls = j.status === "running" ? "tag-info" : (j.status === "done" ? "tag-safe" : "tag-concerning");
+        const elapsed = j.startedAtMs ? Math.max(0, (Date.now() - j.startedAtMs) / 1000).toFixed(1) + "s" : "";
+        const pkts = j.livePackets || [];
+        const feed = pkts.length ? `<div class="live-feed view-tech">${pkts.slice().reverse().map((p) => `
+          <div class="live-line">
+            <span class="${p.error ? "text-danger" : "text-info"}" style="min-width:52px;">${esc(p.method)}</span>
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.host)}${esc(p.path)}</span>
+            <span style="color:var(--text-muted);">${p.error ? "TLS blocked" : fmtBytes(p.bytes)}</span>
+            <span style="color:var(--text-muted);">${esc(p.process)}</span>
+          </div>`).join("")}</div>` : "";
+        return `<div class="job-bar">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+            <span style="font-weight:600;">${esc(j.label)}</span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              ${j.status === "running" ? `<span class="mono" style="color:var(--text-muted);">${elapsed} · ${j.requestCount || 0} caught</span>` : ""}
+              <span class="tag ${tagCls}">${esc(j.status)}</span>
+            </div>
+          </div>
+          <div class="sub">${esc(j.message || "")}</div>
+          ${feed}
+        </div>`;
+      }).join("");
+    }
+
+    async function pollJob(jobId) {
+      state.activeJobId = jobId;
+      let failures = 0;
+      while (true) {
+        try {
+          const job = await apiGet("/api/jobs/" + encodeURIComponent(jobId));
+          failures = 0;
+          const idx = state.jobs.findIndex((j) => j.id === job.id);
+          if (idx >= 0) state.jobs[idx] = job; else state.jobs.push(job);
+          renderJobs();
+          if (job.status !== "running") {
+            await loadState();
+            if (job.status === "done" && job.resultSlug && job.resultVersion) {
+              go(`#/report/${encodeURIComponent(job.resultSlug)}/${encodeURIComponent(job.resultVersion)}`);
+            }
+            break;
+          }
+        } catch (err) {
+          failures++;
+          if (failures >= 3) {
+            const idx = state.jobs.findIndex((j) => j.id === jobId);
+            if (idx >= 0) {
+              state.jobs[idx].status = "error";
+              state.jobs[idx].message = "Lost connection while polling check status.";
+              renderJobs();
+            }
+            showError("Failed to poll check status: " + err.message);
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+
+    function reportToMarkdown(r) {
+      const ns = r.normalSummary || {};
+      const scoreLine = typeof ns.privacyScore === "number"
+        ? `${ns.privacyScore}${ns.scoreProvisional ? "*" : ""}/100 (${ns.privacyGrade || ""})`
+        : "Withheld (incomplete or failed capture)";
+      const lines = [
+        `# Glassbox: ${r.appName} v${r.version}`,
+        ``,
+        `- **Privacy Score:** ${scoreLine}`,
+        `- **Status:** ${ns.gradeLabel || r.summary.telemetryStatus}`,
+        `- **Summary:** ${ns.caughtLine || ""}`,
+        `- **Health:** ${r.health} · **Requests:** ${r.summary.totalRequests} · **Domains:** ${r.summary.uniqueDomains} · **Fields:** ${r.summary.uniqueFields}`,
+        ``
+      ];
+      if ((r.tlsBlockedHosts || []).length) {
+        lines.push(`## Blocked TLS Hosts`, ...r.tlsBlockedHosts.map((h) => `- \`${h}\``), ``);
+      }
+      if (r.disclosures.length) {
+        lines.push(`## Disclosures`, ...r.disclosures.map((d) => `- **${d.host}** (${d.vendor}): ${d.summary}`), ``);
+      }
+      if (r.fields.length) {
+        lines.push(`## Fields`, `| Path | Category | Source | Sample |`, `| --- | --- | --- | --- |`);
+        for (const f of r.fields) {
+          lines.push(`| \`${f.path}\` | \`${f.category}\` | ${f.source} | \`${(f.sampleValues?.[0] || "").replace(/\|/g, "\\|")}\` |`);
+        }
+      }
+      return lines.join("\n") + "\n";
+    }
+
+    function diffToMarkdown(d) {
+      const title = isCrossAppDiff(d)
+        ? `${diffFromName(d)} v${d.fromVersion} -> ${d.appName} v${d.toVersion}`
+        : `${d.appName} (${d.fromVersion} -> ${d.toVersion})`;
+      return [
+        `# Glassbox Diff: ${title}`,
+        ``,
+        `**Verdict:** \`${d.verdict.toUpperCase()}\` — ${d.headline}`,
+        ``,
+        ...(d.highlights || []).map((h) => `- ${h}`),
+      ].join("\n") + "\n";
+    }
+
+    function setModalBackdropInert(isInert) {
+      for (const sel of [".workspace", ".tb-left", ".mode-switch"]) {
+        const el = document.querySelector(sel);
+        if (el) el.inert = isInert;
+      }
+    }
+    let drawerLoadSeq = 0;
+    async function openRecordsDrawer(slug, version, filter, reportObj) {
+      const reqSeq = ++drawerLoadSeq;
+      state.drawerOpener = document.activeElement;
+      state.drawerOpen = true;
+      state.drawerTitle = `${slug} v${version} — Captured Packets`;
+      state.drawerFilter = filter || "";
+      state.drawerRecords = [];
+      setModalBackdropInert(true);
+      renderDrawer(true, true);
+      try {
+        let url = `/api/records?slug=${encodeURIComponent(slug)}&version=${encodeURIComponent(version)}`;
+        if (reportObj && reportObj.runId) url += `&runId=${encodeURIComponent(reportObj.runId)}`;
+        if (reportObj && reportObj.capturedAt) url += `&capturedAt=${encodeURIComponent(reportObj.capturedAt)}`;
+        const recs = await apiGet(url);
+        if (reqSeq !== drawerLoadSeq || !state.drawerOpen) return;
+        state.drawerRecords = recs;
+        renderDrawer(false, false);
+      } catch (err) {
+        if (reqSeq !== drawerLoadSeq || !state.drawerOpen) return;
+        closeDrawer();
+        showError("Could not load raw packets: " + err.message);
+      }
+    }
+    function closeDrawer() {
+      drawerLoadSeq++;
+      const wasOpen = state.drawerOpen;
+      state.drawerOpen = false;
+      setModalBackdropInert(false);
+      document.getElementById("drawer-host").innerHTML = "";
+      if (wasOpen && state.drawerOpener && state.drawerOpener.isConnected && typeof state.drawerOpener.focus === "function") {
+        state.drawerOpener.focus();
+      }
+      state.drawerOpener = null;
+    }
+    function renderDrawer(loading, focusClose) {
+      const host = document.getElementById("drawer-host");
+      if (!state.drawerOpen) { host.innerHTML = ""; return; }
+      const prevActive = document.activeElement;
+      const wasInDrawer = Boolean(prevActive && host.contains(prevActive));
+      const prevId = wasInDrawer && prevActive ? prevActive.id : "";
+      const filtered = state.drawerFilter
+        ? state.drawerRecords.filter((r) => r.host === state.drawerFilter || `${r.method} ${r.protocol}://${r.host}${r.path}` === state.drawerFilter)
+        : state.drawerRecords;
+      const body = loading
+        ? `<div class="callout"><div class="callout-body">Decoding captured packets...</div></div>`
+        : (filtered.length ? filtered.map((rec) => `
+          <div class="callout" style="margin-bottom:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <code style="color:var(--text);font-weight:600;">${esc(rec.method)} ${esc(rec.host)}${esc(rec.path)}</code>
+              <span class="tag ${rec.error ? "tag-concerning" : "tag-info"}">${rec.error ? "error" : (rec.status || "ok")}</span>
+            </div>
+            <div class="sub mono" style="font-size:11.5px;margin-top:6px;">
+              ${esc(rec.scenario)} · ${esc(rec.process)} · ${esc(rec.format)} (${esc((rec.encodings||[]).join(", "))}) · ${fmtBytes(rec.requestBytes)} · ${rec.durationMs} ms
+            </div>
+            ${rec.error ? `<div class="text-danger" style="margin-top:8px;font-size:12px;">${esc(rec.error)}</div>` : ""}
+            ${rec.decodedQuery ? `<div class="sec-head" style="margin:12px 0 4px;">Query Parameters</div><pre>${esc(JSON.stringify(rec.decodedQuery, null, 2))}</pre>` : ""}
+            ${rec.decodedBody ? `<div class="sec-head" style="margin:12px 0 4px;">Decoded Body</div><pre>${esc(JSON.stringify(rec.decodedBody, null, 2))}</pre>` : ""}
+            <details class="adv"><summary>Request Headers (${Object.keys(rec.headers||{}).length})</summary><pre>${esc(JSON.stringify(rec.headers, null, 2))}</pre></details>
+          </div>`).join("") : `<div class="callout"><div class="callout-body">No captured packets match this filter.</div></div>`);
+
+      host.innerHTML = `<div class="drawer-bg" id="drawer-bg"><div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+          <strong id="drawer-title" style="font-size:14px;">${esc(state.drawerTitle)}</strong>
+          <button type="button" class="btn-secondary" id="drawer-close">Close</button>
+        </div>
+        ${state.drawerFilter ? `<div class="sub" style="margin-bottom:12px;">Filter: <code>${esc(state.drawerFilter)}</code> · <span class="link" id="drawer-clear" tabindex="0" role="button">Show all</span></div>` : ""}
+        ${body}
+      </div></div>`;
+      const closeBtn = document.getElementById("drawer-close");
+      closeBtn.onclick = closeDrawer;
+      document.getElementById("drawer-bg").onclick = (e) => { if (e.target.id === "drawer-bg") closeDrawer(); };
+      const clr = document.getElementById("drawer-clear");
+      if (clr) bindActivate(clr, () => { state.drawerFilter = ""; renderDrawer(false, false); });
+      if (focusClose || wasInDrawer) {
+        const restoreEl = (prevId && document.getElementById(prevId)) || closeBtn;
+        if (restoreEl) restoreEl.focus();
+      }
+    }
+
+    function renderOverview() {
+      const groups = groupedApps();
+      const totalFields = state.reports.reduce((s, r) => s + r.summary.uniqueFields, 0);
+
+      // Plain view: ONE clean row per app (latest version + version count), zero duplicate card walls!
+      const plainApps = groups.length ? groups.map((g) => {
+        const latest = g.versions[0];
+        const ns = latest.normalSummary || {};
+        return `<div class="list-row clickable" tabindex="0" role="link" data-open-report="${reportDataAttr(g.slug, latest.version)}">
+          <div style="min-width:0;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="dot ${levelDot(ns.gradeLevel)}"></span>
+              <span class="row-title">${esc(g.name)}</span>
+              <span class="mono" style="color:var(--text-muted);">v${esc(latest.version)}</span>
+              ${g.versions.length > 1 ? `<span style="color:var(--text-muted);font-size:11.5px;">· ${g.versions.length} versions</span>` : ""}
+            </div>
+            <div class="row-desc">${esc(ns.caughtLine || ns.bottomLine || "")}</div>
+          </div>
+          <div class="row-badges">
+            ${scorePillHtml(ns, false)}
+            <span class="tag ${levelTag(ns.gradeLevel)}">${esc(ns.gradeLabel || latest.summary.telemetryStatus)}</span>
+          </div>
+        </div>`;
+      }).join("") : `<div class="list-row"><div class="row-desc">No apps checked yet. Drop an <code>.exe</code> onto this window or click <strong>+ Check app</strong>.</div></div>`;
+
+      const plainDiffs = state.diffs.length ? state.diffs.map((d) => `
+        <div class="list-row clickable" tabindex="0" role="link" data-open-diff="${diffDataAttr(d)}">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="dot ${verdictDot(d.verdict)}"></span>
+              ${diffTitleHtml(d)}
+            </div>
+            <div class="row-desc">${esc(d.plainHeadline || d.headline)}</div>
+          </div>
+          <div class="row-badges">
+            ${diffScorePillHtml(d)}
+            <span class="tag ${verdictTag(d.verdict)}">${esc(plainVerdict(d.verdict))}</span>
+          </div>
+        </div>`).join("") : `<div class="list-row"><div class="row-desc">No version comparisons yet.</div></div>`;
+
+      const techRows = state.reports.length ? state.reports.map((r) => `
+        <tr class="clickable-row" tabindex="0" role="link" data-open-report="${reportDataAttr(r.appSlug, r.version)}" data-row="${esc(`${r.appName} ${r.appSlug} ${r.version} ${r.appKind} ${r.summary.telemetryStatus}`).toLowerCase()}">
+          <td><strong>${esc(r.appName)}</strong> <span class="mono" style="color:var(--text-muted);">v${esc(r.version)}</span></td>
+          <td class="num">${scorePillHtml(r.normalSummary, false)}</td>
+          <td style="color:var(--text-secondary);">${esc(r.appKind)}</td>
+          <td><span class="tag ${healthTag(r.health)}">${esc(r.health)}</span></td>
+          <td><span class="tag ${telemetryStatusTag(r.summary.telemetryStatus)}">${esc(r.summary.telemetryStatus)}</span></td>
+          <td class="num">${r.summary.uniqueDomains} (${r.summary.telemetryDomains})</td>
+          <td class="num">${r.summary.uniqueFields}</td>
+          <td class="num">${r.summary.totalRequests} · ${fmtBytes(r.summary.totalRequestBytes)}</td>
+        </tr>`).join("") : `<tr><td colspan="8" style="color:var(--text-muted);">No snapshots yet.</td></tr>`;
+
+      return `
+        <div class="page-header">
+          <div>
+            <h1>All Apps</h1>
+            <p class="sub view-normal">Click any app to see what it contacts and sends. Drop an <code>.exe</code> anywhere to check it.</p>
+            <p class="sub view-tech">Clean-room HTTPS MITM index across ${groups.length} app(s) and ${state.reports.length} snapshot(s).</p>
+          </div>
+          <div class="actions">
+            <input type="search" id="app-search" class="view-tech" placeholder="Filter snapshots... (/)" style="width:210px;">
+            <button class="btn-primary" id="cta-audit">+ Check app</button>
+          </div>
+        </div>
+
+        <div class="view-normal">
+          <div class="sec-head" style="margin-top:0;"><span>Apps (${groups.length})</span></div>
+          <div class="panel">${plainApps}</div>
+
+          <div class="sec-head"><span>Recent Version Changes</span></div>
+          <div class="panel">${plainDiffs}</div>
+        </div>
+
+        <div class="view-tech">
+          <div class="metric-strip">
+            <div class="metric-cell"><div class="metric-label">Apps</div><div class="metric-val">${groups.length}</div></div>
+            <div class="metric-cell"><div class="metric-label">Snapshots</div><div class="metric-val">${state.reports.length}</div></div>
+            <div class="metric-cell"><div class="metric-label">Version Diffs</div><div class="metric-val">${state.diffs.length}</div></div>
+            <div class="metric-cell"><div class="metric-label">Decoded Fields</div><div class="metric-val">${totalFields}</div></div>
+          </div>
+
+          <div class="sec-head"><span>Snapshots</span></div>
+          <div class="panel table-wrap">
+            <table>
+              <thead><tr><th>Application</th><th class="num">Score</th><th>Kind</th><th>Health</th><th>Telemetry</th><th class="num">Domains (Tel)</th><th class="num">Fields</th><th class="num">Traffic</th></tr></thead>
+              <tbody id="app-tbody">${techRows}</tbody>
+            </table>
+          </div>
+        </div>`;
+    }
+
+    function renderDiffsList() {
+      const rows = state.diffs.length ? state.diffs.map((d) => `
+        <div class="list-row clickable" tabindex="0" role="link" data-open-diff="${diffDataAttr(d)}">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="dot ${verdictDot(d.verdict)}"></span>
+              ${diffTitleHtml(d)}
+            </div>
+            <div class="row-desc view-normal">${esc(d.plainHeadline || d.headline)}</div>
+            <div class="row-desc view-tech">${esc(d.headline)} · +${d.fields.added.length}/-${d.fields.removed.length} fields · ${d.volume.fromRequests}→${d.volume.toRequests} reqs</div>
+          </div>
+          <div class="row-badges">
+            ${diffScorePillHtml(d)}
+            <span class="tag ${verdictTag(d.verdict)} view-normal">${esc(plainVerdict(d.verdict))}</span>
+            <span class="tag ${verdictTag(d.verdict)} view-tech">${esc(d.verdict.replace(/_/g, " "))}</span>
+          </div>
+        </div>`).join("") : `<div class="list-row"><div class="row-desc">No version diffs yet.</div></div>`;
+
+      return `
+        <div class="page-header">
+          <div>
+            <h1>Version Diffs</h1>
+            <p class="sub">Privacy changes detected between consecutive versions of the same app.</p>
+          </div>
+          <button class="btn-secondary" ${state.reports.length < 2 ? "disabled" : ""} id="cta-compare">Compare any two</button>
+        </div>
+        <div class="panel">${rows}</div>`;
+    }
+
+    function renderReport(slug, version) {
+      const r = state.reports.find((x) => x.appSlug === slug && x.version === version);
+      if (!r) return `<div class="callout"><div class="callout-body">Snapshot not found.</div></div>`;
+      const allVersions = state.reports.filter((x) => x.appSlug === slug);
+      const ns = r.normalSummary || { buckets: [] };
+      const related = state.diffs.filter(
+        (d) =>
+          (diffFromSlug(d) === r.appSlug && d.fromVersion === r.version) ||
+          (d.appSlug === r.appSlug && d.toVersion === r.version)
+      );
+
+      const verTabs = allVersions.length > 1 ? `<div class="ver-tabs">${allVersions.map((v) => `
+        <button class="ver-tab ${v.version === r.version ? "active" : ""}" data-open-report="${reportDataAttr(v.appSlug, v.version)}">v${esc(v.version)}</button>`).join("")}</div>` : "";
+
+      const normalWho = r.disclosures.length ? r.disclosures.map((d) => `
+        <div class="list-row">
+          <div>
+            <div class="row-title">${esc(d.vendor)}</div>
+            <div class="row-desc">${esc(d.plainSummary || d.summary)}</div>
+          </div>
+          <span class="tag">${esc(plainCategory(d.category))}</span>
+        </div>`).join("") : (
+          r.health === "ok" && !(r.tlsBlockedHosts && r.tlsBlockedHosts.length)
+            ? `<div class="list-row"><div class="row-desc text-safe">No outside servers were contacted during this check.</div></div>`
+            : `<div class="list-row"><div class="row-desc text-warn">No outbound requests could be inspected (capture was incomplete or blocked).</div></div>`
+        );
+
+      const normalChecklist = (ns.buckets || []).map((bk) => `
+        <div class="list-row">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="dot ${levelDot(bk.level)}"></span>
+              <span class="row-title">${esc(bk.title)}</span>
+            </div>
+            <div class="row-desc">${esc(bk.details)}</div>
+          </div>
+          <span class="tag ${levelTag(bk.level)}">${esc(bk.status)}</span>
+        </div>`).join("");
+
+      const relatedHtml = related.length ? `
+        <div class="sec-head"><span>Version Changes</span></div>
+        <div class="panel">${related.map((d) => `
+          <div class="list-row clickable" tabindex="0" role="link" data-open-diff="${diffDataAttr(d)}">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="dot ${verdictDot(d.verdict)}"></span>
+                ${isCrossAppDiff(d)
+                  ? diffTitleHtml(d)
+                  : `<span class="row-title mono">v${esc(d.fromVersion)} → v${esc(d.toVersion)}</span>`}
+              </div>
+              <div class="row-desc view-normal">${esc(d.plainHeadline || d.headline)}</div>
+              <div class="row-desc view-tech">${esc(d.headline)}</div>
+            </div>
+            <div class="row-badges">
+              ${diffScorePillHtml(d)}
+              <span class="tag ${verdictTag(d.verdict)} view-normal">${esc(plainVerdict(d.verdict))}</span>
+              <span class="tag ${verdictTag(d.verdict)} view-tech">${esc(d.verdict.replace(/_/g, " "))}</span>
+            </div>
+          </div>`).join("")}</div>` : "";
+
+      const tlsBannerPlain = (r.tlsBlockedHosts || []).length ? `<div class="callout callout-warn">
+        <div class="callout-title" style="font-size:13px;">Some connections blocked inspection</div>
+        <div class="callout-body">This app refused traffic inspection for ${r.tlsBlockedHosts.length === 1 ? "1 server" : r.tlsBlockedHosts.length + " servers"} (${r.tlsBlockedHosts.map(esc).join(", ")}), so those payloads could not be read.</div>
+      </div>` : "";
+
+      const tlsBanner = (r.tlsBlockedHosts || []).length ? `<div class="callout callout-warn">
+        <div class="callout-title" style="font-size:13px;">TLS-Pinned / Blocked Hosts</div>
+        <div class="callout-body">Rejected Glassbox inspection certificate for: ${r.tlsBlockedHosts.map((h) => `<code>${esc(h)}</code>`).join(", ")}</div>
+      </div>` : "";
+
+      const scenarioRows = (r.scenarios || []).map((sc) => `
+        <tr>
+          <td><code>${esc(sc.name)}</code></td>
+          <td><code>${esc(sc.command)}</code></td>
+          <td class="num"><code>${sc.timedOut ? "TIMEOUT" : esc(sc.exitCode)}</code></td>
+          <td class="num">${sc.durationMs} ms</td>
+        </tr>`).join("");
+
+      const epRows = r.endpoints.length ? r.endpoints.map((ep) => `
+        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc(ep.key)}">
+          <td><code>${esc(ep.key)}</code></td>
+          <td><code>${esc((ep.formats||[]).join(", "))} (${esc((ep.encodings||[]).join(", "))})</code></td>
+          <td><code>${esc((ep.processes||[]).join(", "))}</code></td>
+          <td class="num">${ep.requests}</td>
+        </tr>`).join("") : `<tr><td colspan="4" style="color:var(--text-muted);">None</td></tr>`;
+
+      const fieldRows = r.fields.length ? r.fields.map((f) => `
+        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc((f.hosts||[])[0] || "")}" data-field="${esc(`${f.path} ${f.category} ${(f.hosts||[]).join(" ")}`).toLowerCase()}">
+          <td><code>${esc(f.path)}</code><div style="color:var(--text-muted);font-size:11.5px;">${esc(f.reason)}</div></td>
+          <td><span class="tag ${catTag(f.category)}">${esc(f.category)}</span></td>
+          <td><code>${esc(f.source)}</code></td>
+          <td class="num"><code>${Number(f.maxEntropy || 0).toFixed(2)}</code></td>
+          <td><code>${esc((f.sampleValues||[])[0] || "")}</code></td>
+        </tr>`).join("") : `<tr><td colspan="5" style="color:var(--text-muted);">No decoded fields</td></tr>`;
+
+      const scoreReasonsHtml = (ns.scoreBreakdown || []).length
+        ? `<div class="score-reasons">${ns.scoreBreakdown.map((item) => `<span class="score-reason">${esc(item)}</span>`).join("")}</div>`
+        : "";
+
+      return `
+        <div class="page-header">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h1>${esc(r.appName)}</h1>
+              <span class="mono" style="color:var(--text-secondary);">v${esc(r.version)}</span>
+              ${scorePillHtml(ns, true)}
+              <span class="tag ${levelTag(ns.gradeLevel)} view-normal"><span class="dot ${levelDot(ns.gradeLevel)}"></span>${esc(ns.gradeLabel)}</span>
+              <span class="tag ${healthTag(r.health)} view-tech">health: ${esc(r.health)}</span>
+            </div>
+            ${verTabs}
+          </div>
+          <div class="actions view-tech">
+            <button class="btn-secondary" id="btn-inspect-all">Raw Packets</button>
+            <button class="btn-secondary" id="btn-copy-md">Copy MD</button>
+            <button class="btn-secondary" id="btn-copy-json">Copy JSON</button>
+          </div>
+        </div>
+
+        <div class="view-normal">
+          ${tlsBannerPlain}
+          <div class="callout">
+            <div class="callout-title">${esc(ns.caughtLine || "")}</div>
+            <div class="callout-body">${esc(ns.bottomLine || "")}</div>
+            ${scoreReasonsHtml}
+          </div>
+
+          <div class="sec-head"><span>Who It Contacted</span></div>
+          <div class="panel">${normalWho}</div>
+
+          <div class="sec-head"><span>Data Breakdown</span></div>
+          <div class="panel">${normalChecklist}</div>
+
+          ${relatedHtml}
+
+          <div class="sec-head"><span>What You Can Do</span></div>
+          <div class="callout" style="margin-bottom:0;"><div class="callout-body" style="margin-top:0;color:var(--text);">${esc(ns.whatYouCanDo || "")}</div></div>
+        </div>
+
+        <div class="view-tech">
+          ${tlsBanner}
+          <div class="metric-strip">
+            <div class="metric-cell"><div class="metric-label">Requests</div><div class="metric-val">${r.summary.totalRequests}</div></div>
+            <div class="metric-cell"><div class="metric-label">Body Bytes</div><div class="metric-val">${fmtBytes(r.summary.totalRequestBytes)}</div></div>
+            <div class="metric-cell"><div class="metric-label">Domains (Telemetry)</div><div class="metric-val">${r.summary.uniqueDomains} (${r.summary.telemetryDomains})</div></div>
+            <div class="metric-cell"><div class="metric-label">Decoded Fields</div><div class="metric-val">${r.summary.uniqueFields}</div></div>
+          </div>
+
+          <div class="sec-head"><span>Endpoints &amp; Process Attribution</span><span style="text-transform:none;font-weight:400;">Click a row to inspect raw payload</span></div>
+          <div class="panel table-wrap">
+            <table>
+              <thead><tr><th>Endpoint</th><th>Format / Encoding</th><th>Process</th><th class="num">Reqs</th></tr></thead>
+              <tbody>${epRows}</tbody>
+            </table>
+          </div>
+
+          <div class="sec-head">
+            <span>Normalized Fields (${r.fields.length})</span>
+            <input type="search" id="field-search" placeholder="Filter fields... (/)" style="width:220px;padding:4px 9px;font-size:12px;">
+          </div>
+          <div class="panel table-wrap">
+            <table>
+              <thead><tr><th>Field Path</th><th>Category</th><th>Source</th><th class="num">Entropy</th><th>Clean-Room Sample</th></tr></thead>
+              <tbody id="field-tbody">${fieldRows}</tbody>
+            </table>
+          </div>
+
+          <div class="sec-head"><span>Scenarios (${esc(r.platform)}/${esc(r.arch)} · ${esc(r.proxyBackend)})</span></div>
+          <div class="panel table-wrap">
+            <table>
+              <thead><tr><th>Scenario</th><th>Command</th><th class="num">Exit</th><th class="num">Duration</th></tr></thead>
+              <tbody>${scenarioRows}</tbody>
+            </table>
+          </div>
+          ${relatedHtml}
+        </div>`;
+    }
+
+    function renderDiff(fromSlug, fromV, toSlug, toV) {
+      const d = findDiff(fromSlug, fromV, toSlug, toV);
+      if (!d) return `<div class="callout"><div class="callout-body">Diff not found.</div></div>`;
+      const fSlug = diffFromSlug(d);
+      const fName = diffFromName(d);
+      const cross = isCrossAppDiff(d);
+
+      const domRows = [
+        ...(d.domains.added||[]).map((x)=>`<tr><td class="diff-add">+ Added</td><td><code>${esc(x.host)}</code></td><td>${esc(x.vendor)}</td><td><span class="tag tag-watch">${esc(x.category)}</span></td><td>${esc(x.purpose)}</td></tr>`),
+        ...(d.domains.removed||[]).map((x)=>`<tr><td class="diff-rem">− Removed</td><td><code>${esc(x.host)}</code></td><td>${esc(x.vendor)}</td><td><span class="tag tag-safe">${esc(x.category)}</span></td><td>${esc(x.purpose)}</td></tr>`)
+      ].join("") || `<tr><td colspan="5" style="color:var(--text-muted);">No domain additions or removals (${d.domains.unchangedCount} unchanged).</td></tr>`;
+
+      const fldRows = [
+        ...(d.fields.added||[]).map((f)=>`<tr><td class="diff-add">+ Added</td><td><code>${esc(f.path)}</code></td><td><code>${esc(f.source)}</code></td><td><span class="tag ${catTag(f.category)}">${esc(f.category)}</span></td><td><code>${esc((f.sampleValues||[])[0]||"")}</code></td></tr>`),
+        ...(d.fields.removed||[]).map((f)=>`<tr><td class="diff-rem">− Removed</td><td><code>${esc(f.path)}</code></td><td><code>${esc(f.source)}</code></td><td><span class="tag ${catTag(f.category)}">${esc(f.category)}</span></td><td><code>${esc((f.sampleValues||[])[0]||"")}</code></td></tr>`)
+      ].join("") || `<tr><td colspan="5" style="color:var(--text-muted);">No field schema changes detected.</td></tr>`;
+
+      const addedByVendor = new Map();
+      for (const x of (d.domains.added || [])) {
+        if (!addedByVendor.has(x.vendor)) {
+          addedByVendor.set(x.vendor, `${esc(x.vendor)} (${esc(plainCategory(x.category))})`);
+        }
+      }
+      const addedServices = Array.from(addedByVendor.values());
+      const removedServices = Array.from(new Set((d.domains.removed||[]).map((x)=>esc(x.vendor))));
+
+      return `
+        <div class="page-header">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h1>${cross ? `${esc(fName)} → ${esc(d.appName)}` : esc(d.appName)}</h1>
+              <span class="mono" style="color:var(--text-secondary);">
+                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(fSlug, d.fromVersion)}">${cross ? `${esc(fName)} ` : ""}v${esc(d.fromVersion)}</span> →
+                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(d.appSlug, d.toVersion)}">${cross ? `${esc(d.appName)} ` : ""}v${esc(d.toVersion)}</span>
+              </span>
+              ${diffScorePillHtml(d)}
+              <span class="tag ${verdictTag(d.verdict)} view-normal"><span class="dot ${verdictDot(d.verdict)}"></span>${esc(plainVerdict(d.verdict))}</span>
+              <span class="tag ${verdictTag(d.verdict)} view-tech">${esc(d.verdict.replace(/_/g, " "))}</span>
+            </div>
+          </div>
+          <div class="actions view-tech">
+            <button class="btn-secondary" id="btn-copy-diff-md">Copy MD</button>
+            <button class="btn-secondary" id="btn-copy-diff-json">Copy JSON</button>
+          </div>
+        </div>
+
+        <div class="view-normal">
+          <div class="callout">
+            <div class="callout-title">${esc(d.plainHeadline || d.headline)}</div>
+            <div class="callout-body">${(d.plainHighlights||d.highlights||[]).map((h)=>`<div>• ${esc(h)}</div>`).join("")}</div>
+          </div>
+          <div class="sec-head"><span>Service Changes</span></div>
+          <div class="panel">
+            <div class="list-row">
+              <div><div class="row-title">Started contacting</div><div class="row-desc">${addedServices.length ? addedServices.join(", ") : "None"}</div></div>
+            </div>
+            <div class="list-row">
+              <div><div class="row-title">Stopped contacting</div><div class="row-desc">${removedServices.length ? removedServices.join(", ") : "None"}</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="view-tech">
+          <div class="callout">
+            <div class="callout-title" style="font-size:13.5px;">${esc(d.headline)}</div>
+            <div class="callout-body">${(d.highlights||[]).map((h)=>`<div>• ${esc(h)}</div>`).join("")}</div>
+          </div>
+          <div class="metric-strip">
+            <div class="metric-cell"><div class="metric-label">Requests</div><div class="metric-val">${d.volume.fromRequests} → ${d.volume.toRequests}</div></div>
+            <div class="metric-cell"><div class="metric-label">Body Volume</div><div class="metric-val">${fmtBytes(d.volume.fromBytes)} → ${fmtBytes(d.volume.toBytes)}</div></div>
+            <div class="metric-cell"><div class="metric-label">Fields +/-</div><div class="metric-val">+${d.fields.added.length} / −${d.fields.removed.length}</div></div>
+            <div class="metric-cell"><div class="metric-label">Domains +/-</div><div class="metric-val">+${d.domains.added.length} / −${d.domains.removed.length}</div></div>
+          </div>
+
+          <div class="sec-head"><span>Domain Delta</span></div>
+          <div class="panel table-wrap">
+            <table><thead><tr><th>Change</th><th>Domain</th><th>Vendor</th><th>Category</th><th>Purpose</th></tr></thead><tbody>${domRows}</tbody></table>
+          </div>
+
+          <div class="sec-head"><span>Field Schema Delta</span></div>
+          <div class="panel table-wrap">
+            <table><thead><tr><th>Change</th><th>Field Path</th><th>Source</th><th>Category</th><th>Sample</th></tr></thead><tbody>${fldRows}</tbody></table>
+          </div>
+        </div>`;
+    }
+
+    function renderAuditPage() {
+      const profilesHtml = state.profiles.length ? state.profiles.map((p) => `
+        <div class="list-row">
+          <div>
+            <div class="row-title">${esc(p.name)}</div>
+            <div class="row-desc">${esc(p.description)}</div>
+            <div class="mono" style="color:var(--text-muted);font-size:11px;margin-top:4px;">${(p.versions||[]).map((v)=>"v"+esc(v.version)).join(" · ")}</div>
+          </div>
+          <button class="btn-secondary" data-run-profile="${esc(p.file)}">Run profile</button>
+        </div>`).join("") : `<div class="list-row"><div class="row-desc">No profiles in <code>profiles/</code>.</div></div>`;
+
+      const hasRunningJob = state.jobs.some((j) => j.status === "running");
+      return `
+        <div class="page-header">
+          <div>
+            <h1>Check an App</h1>
+            <p class="sub">Runs the target with a fresh temporary profile and home directory (environment-level isolation; not an OS container).</p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <div class="drop-zone">Drop an <code>.exe</code> anywhere on this window${state.nativePicker ? ", or click Browse to pick one." : "."}</div>
+          <form id="audit-form">
+            <div class="form-grid">
+              <label class="field">Executable or Command
+                <div class="input-row">
+                  <input type="text" id="f-cmd" required value="${esc(state.prefillCmd)}" placeholder="e.g. node, or C:\\Program Files\\App\\app.exe">
+                  ${state.nativePicker ? `<button type="button" class="btn-secondary" id="btn-browse">Browse...</button>` : ""}
+                </div>
+              </label>
+              <label class="field">Arguments (optional)
+                <input type="text" id="f-args" placeholder="--version">
+              </label>
+            </div>
+
+            <details class="adv">
+              <summary>Advanced options</summary>
+              <div class="form-grid" style="margin-top:12px;">
+                <label class="field">Display Name<input type="text" id="f-name" placeholder="Auto-detected"></label>
+                <label class="field">Version Label<input type="text" id="f-ver" value="local"></label>
+                <label class="field">Hold Open (ms, desktop apps)<input type="number" id="f-hold" min="0" placeholder="e.g. 12000"></label>
+                <label class="field" style="justify-content:flex-end;">
+                  <span style="display:flex;align-items:center;gap:8px;color:var(--text);padding:6px 0;">
+                    <input id="f-electron" type="checkbox"> Desktop / Electron app <span class="view-tech" style="color:var(--text-muted);">(proxy + QUIC off + leaf SPKI pin)</span>
+                  </span>
+                </label>
+              </div>
+            </details>
+
+            <div style="margin-top:14px;display:flex;gap:10px;align-items:center;">
+              <button type="submit" class="btn-primary" id="audit-submit" ${hasRunningJob ? "disabled" : ""}>${hasRunningJob ? "Check running..." : "Start check"}</button>
+              <span id="audit-err" class="text-danger" style="font-size:12px;"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="sec-head"><span>Multi-Version Profiles</span></div>
+        <div class="panel">${profilesHtml}</div>`;
+    }
+
+    function renderComparePage() {
+      if (state.reports.length < 2) {
+        return `<div class="callout"><div class="callout-title">Need at least 2 snapshots</div><div class="callout-body">Check another app or version first.</div></div>`;
+      }
+      const opts = state.reports.map((r) => `<option value="${reportDataAttr(r.appSlug, r.version)}">${esc(r.appName)} v${esc(r.version)}</option>`).join("");
+      return `
+        <div class="page-header">
+          <div>
+            <h1>Compare Snapshots</h1>
+            <p class="sub">Generate a privacy diff between any two checked versions.</p>
+          </div>
+        </div>
+        <div class="callout">
+          <form id="compare-form">
+            <div class="form-grid">
+              <label class="field">Before<select id="c-from">${opts}</select></label>
+              <label class="field">After<select id="c-to">${opts}</select></label>
+            </div>
+            <div style="margin-top:14px;display:flex;gap:10px;align-items:center;">
+              <button type="submit" class="btn-primary" id="compare-submit">Compare</button>
+              <span id="compare-err" class="text-danger" style="font-size:12px;"></span>
+            </div>
+          </form>
+        </div>`;
+    }
+
+    function updateBreadcrumb(route) {
+      const el = document.getElementById("tb-crumb");
+      if (route.page === "report") {
+        const r = state.reports.find((x) => x.appSlug === route.slug && x.version === route.version);
+        el.textContent = r ? `${r.appName} v${r.version}` : route.slug;
+      } else if (route.page === "diff") {
+        el.textContent = route.fromSlug !== route.toSlug
+          ? `${route.fromSlug} v${route.fromVersion} → ${route.toSlug} v${route.toVersion}`
+          : `${route.toSlug}  v${route.fromVersion} → v${route.toVersion}`;
+      } else if (route.page === "diffs") {
+        el.textContent = "Version Diffs";
+      } else if (route.page === "audit") {
+        el.textContent = "Check an App";
+      } else if (route.page === "compare") {
+        el.textContent = "Compare";
+      } else {
+        el.textContent = "All Apps";
+      }
+    }
+
+    function render() {
+      const route = parseHash();
+      updateBreadcrumb(route);
+      renderSidebar(route);
+
+      const root = document.getElementById("app");
+      if (route.page === "report") root.innerHTML = renderReport(route.slug, route.version);
+      else if (route.page === "diff") root.innerHTML = renderDiff(route.fromSlug, route.fromVersion, route.toSlug, route.toVersion);
+      else if (route.page === "diffs") root.innerHTML = renderDiffsList();
+      else if (route.page === "audit") root.innerHTML = renderAuditPage();
+      else if (route.page === "compare") root.innerHTML = renderComparePage();
+      else root.innerHTML = renderOverview();
+
+      bindPageEvents(route);
+
+      // Keep keyboard focus anchored inside the rendered view instead of dropping back to <body>.
+      if (!document.activeElement || document.activeElement === document.body) {
+        const heading = root.querySelector("h1");
+        if (heading) {
+          heading.setAttribute("tabindex", "-1");
+          heading.focus({ preventScroll: true });
+        }
+      }
+    }
+
+    function bindPageEvents(route) {
+      const cta = document.getElementById("cta-audit");
+      if (cta) cta.onclick = () => go("#/audit");
+      const cmp = document.getElementById("cta-compare");
+      if (cmp) cmp.onclick = () => go("#/compare");
+
+      document.querySelectorAll("#app [data-open-report]").forEach((el) => {
+        bindActivate(el, () => {
+          const [slug, version] = decodeAttrTuple(el.dataset.openReport);
+          if (slug && version) go(`#/report/${encodeURIComponent(slug)}/${encodeURIComponent(version)}`);
+        });
+      });
+      document.querySelectorAll("#app [data-open-diff]").forEach((el) => {
+        bindActivate(el, () => {
+          const [fromSlug, fromVersion, toSlug, toVersion] = decodeAttrTuple(el.dataset.openDiff);
+          if (fromSlug && fromVersion && toSlug && toVersion) {
+            go(diffRouteHash({ fromAppSlug: fromSlug, fromVersion, appSlug: toSlug, toVersion }));
+          }
+        });
+      });
+
+      if (route.page === "report") {
+        const rep = state.reports.find((x) => x.appSlug === route.slug && x.version === route.version);
+        const inspAll = document.getElementById("btn-inspect-all");
+        if (inspAll) inspAll.onclick = () => openRecordsDrawer(route.slug, route.version, "", rep);
+        document.querySelectorAll("[data-inspect-filter]").forEach((el) => {
+          bindActivate(el, () => openRecordsDrawer(route.slug, route.version, el.dataset.inspectFilter, rep));
+        });
+        const mdBtn = document.getElementById("btn-copy-md");
+        if (mdBtn && rep) mdBtn.onclick = () => copyText(reportToMarkdown(rep), "Markdown");
+        const jsBtn = document.getElementById("btn-copy-json");
+        if (jsBtn && rep) jsBtn.onclick = () => copyText(JSON.stringify(rep, null, 2), "JSON");
+      }
+
+      if (route.page === "diff") {
+        const diff = findDiff(route.fromSlug, route.fromVersion, route.toSlug, route.toVersion);
+        const mdBtn = document.getElementById("btn-copy-diff-md");
+        if (mdBtn && diff) mdBtn.onclick = () => copyText(diffToMarkdown(diff), "Markdown");
+        const jsBtn = document.getElementById("btn-copy-diff-json");
+        if (jsBtn && diff) jsBtn.onclick = () => copyText(JSON.stringify(diff, null, 2), "JSON");
+      }
+
+      const appSearch = document.getElementById("app-search");
+      if (appSearch) {
+        appSearch.oninput = () => {
+          const q = appSearch.value.trim().toLowerCase();
+          document.querySelectorAll("#app-tbody tr[data-row]").forEach((row) => {
+            row.style.display = !q || row.dataset.row.includes(q) ? "" : "none";
+          });
+        };
+      }
+      const fieldSearch = document.getElementById("field-search");
+      if (fieldSearch) {
+        fieldSearch.oninput = () => {
+          const q = fieldSearch.value.trim().toLowerCase();
+          document.querySelectorAll("#field-tbody tr[data-field]").forEach((row) => {
+            row.style.display = !q || row.dataset.field.includes(q) ? "" : "none";
+          });
+        };
+      }
+
+      const browseBtn = document.getElementById("btn-browse");
+      if (browseBtn) {
+        browseBtn.onclick = () => {
+          browseBtn.disabled = true;
+          sendWindowCmd("pick_file");
+        };
+      }
+
+      const auditForm = document.getElementById("audit-form");
+      if (auditForm) {
+        auditForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const submitBtn = document.getElementById("audit-submit");
+          const errEl = document.getElementById("audit-err");
+          errEl.textContent = "";
+          const cmd = document.getElementById("f-cmd").value.trim();
+          const argsRaw = document.getElementById("f-args").value.trim();
+          const args = argsRaw ? splitShellArgs(argsRaw) : [];
+          const name = (document.getElementById("f-name")?.value || "").trim() || null;
+          const version = (document.getElementById("f-ver")?.value || "").trim() || "local";
+          const holdVal = (document.getElementById("f-hold")?.value || "").trim();
+          const holdMs = holdVal ? Number(holdVal) : null;
+          const electron = Boolean(document.getElementById("f-electron")?.checked);
+          state.prefillCmd = "";
+          if (submitBtn) submitBtn.disabled = true;
+          try {
+            const job = await apiPost("/api/audit", { command: cmd, args, name, version, electron, holdMs });
+            await pollJob(job.id);
+          } catch (err) {
+            errEl.textContent = err.message;
+          } finally {
+            const btn = document.getElementById("audit-submit");
+            const stillRunning = state.jobs.some((j) => j.status === "running");
+            if (btn) {
+              btn.disabled = stillRunning;
+              btn.textContent = stillRunning ? "Check running..." : "Start check";
+            }
+          }
+        };
+      }
+
+      document.querySelectorAll("[data-run-profile]").forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            const job = await apiPost("/api/run-profile", { file: btn.dataset.runProfile });
+            await pollJob(job.id);
+          } catch (err) {
+            showError(err.message);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+      });
+
+      const compareForm = document.getElementById("compare-form");
+      if (compareForm) {
+        const toSel = document.getElementById("c-to");
+        if (toSel && toSel.options.length > 1) toSel.selectedIndex = 1;
+        compareForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const submitBtn = document.getElementById("compare-submit");
+          const errEl = document.getElementById("compare-err");
+          errEl.textContent = "";
+          const [fromSlug, fromVersion] = decodeAttrTuple(document.getElementById("c-from").value);
+          const [toSlug, toVersion] = decodeAttrTuple(document.getElementById("c-to").value);
+          if (fromSlug === toSlug && fromVersion === toVersion) {
+            errEl.textContent = "Pick two different snapshots.";
+            return;
+          }
+          if (submitBtn) submitBtn.disabled = true;
+          try {
+            const diff = await apiPost("/api/diff", { fromSlug, fromVersion, toSlug, toVersion });
+            await loadState();
+            go(diffRouteHash(diff));
+          } catch (err) {
+            errEl.textContent = err.message;
+          } finally {
+            const btn = document.getElementById("compare-submit");
+            if (btn) btn.disabled = false;
+          }
+        };
+      }
+    }
+
+    bindActivate(document.getElementById("nav-home"), () => go("#/overview"));
+    document.getElementById("sb-new-check").onclick = () => go("#/audit");
+    document.getElementById("btn-shortcuts").onclick = () => {
+      showToast("T: Plain / Technical · N: Check app · /: Search · Esc: Back");
+    };
+
+    function toggleView(mode) {
+      document.documentElement.dataset.view = mode;
+      document.querySelectorAll("[data-set-view]").forEach((btn) => {
+        btn.setAttribute("aria-pressed", btn.getAttribute("data-set-view") === mode ? "true" : "false");
+      });
+      try { localStorage.setItem("glassbox-view", mode); } catch (e) {}
+    }
+    toggleView(document.documentElement.dataset.view || "normal");
+    document.querySelectorAll("[data-set-view]").forEach((btn) => {
+      btn.onclick = () => toggleView(btn.getAttribute("data-set-view"));
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (IS_DESKTOP && e.altKey && e.key === "F4") {
+        e.preventDefault();
+        sendWindowCmd("close");
+        return;
+      }
+      if (IS_DESKTOP && e.altKey && (e.key === " " || e.code === "Space")) {
+        e.preventDefault();
+        sendWindowCmd("system_menu_key");
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (e.key === "Escape") e.target.blur();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (state.drawerOpen) closeDrawer();
+        else if (parseHash().page !== "overview") go("#/overview");
+        return;
+      }
+      if (state.drawerOpen) return;
+      if (e.key === "t" || e.key === "T") {
+        toggleView(document.documentElement.dataset.view === "normal" ? "tech" : "normal");
+      } else if (e.key === "n" || e.key === "N") {
+        go("#/audit");
+      } else if (e.key === "/") {
+        const s = document.getElementById("field-search") || document.getElementById("app-search");
+        if (s) { e.preventDefault(); s.focus(); }
+      }
+    });
+
+    window.showError = showError;
+    window.loadState = loadState;
+    loadState();
+  })();
+  </script>
+</body>
+</html>

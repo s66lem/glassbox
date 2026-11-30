@@ -1,0 +1,560 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-11-30T15:47:43.101787800+00:00",
+  "runId": "prisma-cli-6.6.0-617dda7b",
+  "appSlug": "prisma-cli",
+  "appName": "Prisma CLI",
+  "appKind": "cli",
+  "version": "6.6.0",
+  "capturedAt": "2026-11-30T02:28:27.899354900+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "proxyBackend": "builtin-rust-mitm",
+  "scenarios": [
+    {
+      "name": "version-check",
+      "command": "prisma.cmd --version",
+      "startedAt": "2026-11-30T02:28:21.975791600+00:00",
+      "durationMs": 3123,
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "name": "validate-schema",
+      "command": "prisma.cmd validate",
+      "startedAt": "2026-11-30T02:28:25.901795200+00:00",
+      "durationMs": 1026,
+      "exitCode": 0,
+      "timedOut": false
+    }
+  ],
+  "health": "ok",
+  "healthNotes": [],
+  "tlsBlockedHosts": [],
+  "summary": {
+    "totalRequests": 1,
+    "totalRequestBytes": 0,
+    "uniqueDomains": 1,
+    "telemetryDomains": 1,
+    "uniqueEndpoints": 1,
+    "uniqueFields": 20,
+    "telemetryStatus": "heavy",
+    "riskBreakdown": {
+      "user_identity": 0,
+      "device_fingerprint": 1,
+      "session_tracking": 2,
+      "usage_behavior": 5,
+      "environment_context": 10,
+      "network_metadata": 0,
+      "other": 2
+    }
+  },
+  "normalSummary": {
+    "gradeLabel": "Collects Hardware & Usage",
+    "gradeLevel": "concerning",
+    "privacyScore": 46,
+    "privacyGrade": "D",
+    "scoreProvisional": false,
+    "scoreBreakdown": [
+      "-18 Hardware fingerprint (1 field)",
+      "-11 Tracking IDs (2 fields)",
+      "-10 Usage activity (5 fields)",
+      "-7 System/environment info (10 fields)",
+      "-8 Telemetry server (1)"
+    ],
+    "caughtLine": "Sent 1 message to 1 company (Prisma).",
+    "bottomLine": "Prisma CLI sends hardware fingerprint details, tracking IDs, and usage activity back to Prisma by default.",
+    "buckets": [
+      {
+        "title": "Personal Info",
+        "level": "safe",
+        "status": "None detected",
+        "details": "No emails, usernames, or personal file paths were sent."
+      },
+      {
+        "title": "Your Computer & Hardware",
+        "level": "concerning",
+        "status": "Hardware fingerprint sent",
+        "details": "Shares identifying hardware traits such as CPU model, memory size, or a unique machine signature."
+      },
+      {
+        "title": "Tracking IDs",
+        "level": "watch",
+        "status": "Uses tracking IDs",
+        "details": "Attaches an anonymous ID so multiple runs can be linked together over time."
+      },
+      {
+        "title": "What You Did",
+        "level": "watch",
+        "status": "Logs activity",
+        "details": "Reports which commands you ran and high-level project/configuration metadata."
+      }
+    ],
+    "whatYouCanDo": "Look for a telemetry or usage-sharing opt-out in the app's settings, or block these servers in your firewall if you prefer privacy."
+  },
+  "disclosures": [
+    {
+      "severity": "high",
+      "host": "checkpoint.prisma.io",
+      "vendor": "Prisma",
+      "category": "telemetry",
+      "summary": "Sends device/machine fingerprint data (`query.signature`); persistent or session tracking IDs (`query.client_event_id`, `query.previous_client_event_id`); command and feature usage behavior (`query.cli_path_hash`, `query.command`, `query.project_hash`); OS, runtime, and version context (`header.user-agent`, `query.arch`, `query.checkpoint_version`) to checkpoint.prisma.io (Prisma — CLI usage telemetry and version update check) across 1 request (20 query/header fields).",
+      "plainSummary": "Sent your computer's hardware details, a tracking ID, which commands you ran, and your operating system and app version to Prisma for usage reporting (once).",
+      "fields": [
+        "query.signature",
+        "query.client_event_id",
+        "query.previous_client_event_id",
+        "query.cli_path_hash",
+        "query.command",
+        "query.project_hash",
+        "query.schema_generators_providers",
+        "query.schema_providers",
+        "header.user-agent",
+        "query.arch",
+        "query.checkpoint_version",
+        "query.ci"
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "host": "checkpoint.prisma.io",
+      "vendor": "Prisma",
+      "category": "telemetry",
+      "purpose": "CLI usage telemetry and version update check",
+      "known": true,
+      "requests": 1,
+      "requestBytes": 0,
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ],
+      "fieldCount": 20,
+      "categoriesPresent": [
+        "device_fingerprint",
+        "session_tracking",
+        "usage_behavior",
+        "environment_context",
+        "other"
+      ]
+    }
+  ],
+  "endpoints": [
+    {
+      "key": "GET https://checkpoint.prisma.io/v1/check/prisma",
+      "method": "GET",
+      "host": "checkpoint.prisma.io",
+      "path": "/v1/check/prisma",
+      "requests": 1,
+      "requestBytes": 0,
+      "formats": [
+        "empty"
+      ],
+      "encodings": [
+        "identity"
+      ],
+      "scenarios": [
+        "validate-schema"
+      ],
+      "processes": [
+        "node.exe (pid 60356)"
+      ],
+      "fieldCount": 20
+    }
+  ],
+  "fields": [
+    {
+      "path": "query.signature",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "b15424c6-3ade-4559-b02c-7ed37aaa86d8"
+      ],
+      "maxEntropy": 3.885,
+      "category": "device_fingerprint",
+      "reason": "Transmits a persistent machine or device fingerprint",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.client_event_id",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "d23707f1-dba6-4225-91a6-87e1734faf57"
+      ],
+      "maxEntropy": 3.819,
+      "category": "session_tracking",
+      "reason": "Correlates requests via a session or trace identifier",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.previous_client_event_id",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [],
+      "maxEntropy": 0.0,
+      "category": "session_tracking",
+      "reason": "Correlates requests via a session or trace identifier",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.cli_path_hash",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "12106271"
+      ],
+      "maxEntropy": 2.156,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.command",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "validate"
+      ],
+      "maxEntropy": 2.75,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.project_hash",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "158d7d2c"
+      ],
+      "maxEntropy": 2.75,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.schema_generators_providers",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "prisma-client-js"
+      ],
+      "maxEntropy": 3.625,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.schema_providers",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "sqlite"
+      ],
+      "maxEntropy": 2.585,
+      "category": "usage_behavior",
+      "reason": "Reports commands run, feature usage, or project metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "header.user-agent",
+      "source": "header",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "prisma/js-checkpoint"
+      ],
+      "maxEntropy": 3.922,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.arch",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "x64"
+      ],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.checkpoint_version",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "4"
+      ],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.ci",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "false"
+      ],
+      "maxEntropy": 2.322,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.ci_name",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [],
+      "maxEntropy": 0.0,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.cli_install_type",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "local"
+      ],
+      "maxEntropy": 1.922,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.local_timestamp",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "2026-11-29T20:28:26-06:00"
+      ],
+      "maxEntropy": 2.908,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.node_version",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "v24.19.0"
+      ],
+      "maxEntropy": 2.75,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.os",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "win32"
+      ],
+      "maxEntropy": 2.322,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.version",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "6.6.0"
+      ],
+      "maxEntropy": 1.522,
+      "category": "environment_context",
+      "reason": "Reports OS, runtime, CI, timezone, or application version metadata",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.check_if_update_available",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [
+        "true"
+      ],
+      "maxEntropy": 2.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    },
+    {
+      "path": "query.information",
+      "source": "query",
+      "types": [
+        "string"
+      ],
+      "occurrences": 1,
+      "sampleValues": [],
+      "maxEntropy": 0.0,
+      "category": "other",
+      "reason": "General payload field",
+      "hosts": [
+        "checkpoint.prisma.io"
+      ],
+      "endpoints": [
+        "GET https://checkpoint.prisma.io/v1/check/prisma"
+      ]
+    }
+  ]
+}

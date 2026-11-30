@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en" data-view="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prisma CLI 4.16.2 -&gt; 5.22.0 Diff — Glassbox</title>
+  <link rel="icon" href="../../icon.svg" type="image/svg+xml">
+  <script>try{var v=localStorage.getItem('glassbox-view');if(v==='tech'||v==='normal'){document.documentElement.dataset.view=v;}}catch(e){}</script>
+  <style>
+:root {
+  --bg: #070d1f;
+  --surface: #0e1933;
+  --surface-alt: #132245;
+  --border: #1e335c;
+  --text: #e6eefc;
+  --muted: #8fa6cc;
+  --accent: #22d3ee;
+  --accent-2: #38bdf8;
+  --clean: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+* { box-sizing: border-box; }
+html[data-view="normal"] .view-tech { display: none !important; }
+html[data-view="tech"] .view-normal { display: none !important; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: radial-gradient(circle at top right, #112240 0%, var(--bg) 52%);
+  color: var(--text);
+  line-height: 1.55;
+  min-height: 100vh;
+}
+a { color: var(--accent-2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
+.container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+header.nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 26px;
+}
+.brand { display: flex; align-items: center; gap: 12px; color: var(--text); font-weight: 700; font-size: 1.15rem; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+.view-toggle {
+  display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px; gap: 2px;
+}
+.view-btn {
+  appearance: none; border: 0; background: transparent; color: var(--muted);
+  padding: 6px 14px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+}
+html[data-view="normal"] .view-btn[data-set-view="normal"],
+html[data-view="tech"] .view-btn[data-set-view="tech"] {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent));
+  color: #061024;
+}
+.subtitle { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+.grid { display: grid; gap: 16px; }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); }
+.card {
+  background: rgba(14, 25, 51, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+.banner {
+  border-left: 4px solid var(--accent);
+  background: rgba(19, 34, 69, 0.88);
+}
+.banner-safe { border-left-color: var(--clean); }
+.banner-watch { border-left-color: var(--warn); }
+.banner-concerning { border-left-color: var(--danger); }
+.banner-inconclusive { border-left-color: var(--muted); }
+.stat-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.stat-value { font-size: 1.55rem; font-weight: 700; margin-top: 4px; color: var(--text); }
+.badge {
+  display: inline-block; padding: 3px 10px; border-radius: 999px;
+  font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase;
+  border: 1px solid transparent; white-space: nowrap;
+}
+.badge-clean { background: rgba(52, 211, 153, 0.14); color: var(--clean); border-color: rgba(52, 211, 153, 0.35); }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: var(--accent-2); border-color: rgba(56, 189, 248, 0.35); }
+.badge-warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.badge-danger { background: rgba(251, 113, 133, 0.14); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+.badge-muted { background: rgba(143, 166, 204, 0.12); color: var(--muted); border-color: rgba(143, 166, 204, 0.28); }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
+tr:last-child td { border-bottom: none; }
+.section-title { font-size: 1.05rem; margin: 26px 0 12px; }
+.disclosure-item {
+  border-left: 3px solid var(--accent);
+  padding: 12px 15px; background: var(--surface-alt); border-radius: 8px; margin-bottom: 10px;
+}
+.disclosure-high { border-left-color: var(--danger); }
+.disclosure-medium { border-left-color: var(--warn); }
+.disclosure-low { border-left-color: var(--accent-2); }
+.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+input[type="search"] {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+}
+.diff-add { color: var(--danger); font-weight: 600; }
+.diff-rem { color: var(--clean); font-weight: 600; }
+.plain-list { margin: 8px 0 0; padding-left: 20px; }
+.plain-list li { margin-bottom: 6px; }
+footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.82rem; }
+</style>
+</head>
+<body>
+  <div class="container">
+    <header class="nav">
+      <a class="brand" href="../../index.html">
+        <img src="../../icon.svg" alt="Glassbox">
+        <span>Glassbox</span>
+      </a>
+      <div class="view-toggle" role="group" aria-label="View mode">
+        <button type="button" class="view-btn" data-set-view="normal">Normal</button>
+        <button type="button" class="view-btn" data-set-view="tech">Technical</button>
+      </div>
+    </header>
+<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;"><div><h1 style="margin:0;">Prisma CLI Privacy Diff</h1><p class="subtitle"><a href="../../apps/prisma-cli/4.16.2.html">v4.16.2</a> &rarr; <a href="../../apps/prisma-cli/5.22.0.html">v5.22.0</a></p></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="badge badge-info mono">46 &rarr; 46 (0)</span><span class="badge badge-clean view-normal" style="font-size:0.86rem;padding:6px 14px;">Better for privacy</span><span class="badge badge-clean view-tech" style="font-size:0.85rem;padding:6px 14px;">IMPROVED</span></div></div>
+<div class="view-normal"><div class="card banner banner-safe" style="margin-top:18px;"><div class="stat-label">What Changed</div><p style="margin:6px 0 0;font-size:1.06rem;">Good news: v5.22.0 sends less data or phones home less often than v4.16.2.</p><ul class="plain-list"><li>Phones home less often now (2 → 1 times during the same test).</li></ul></div><div class="grid grid-2" style="margin-top:16px;"><div class="card"><strong>New Services Contacted</strong><p class="subtitle">None — no new companies or servers were added.</p></div><div class="card"><strong>Services Stopped Contacting</strong><p class="subtitle">None removed in this update.</p></div></div></div>
+<div class="view-tech"><div class="card" style="margin-top:18px;"><strong>Telemetry footprint reduced from 4.16.2 to 5.22.0</strong><ul class="plain-list"><li>Traffic delta: 2 -&gt; 1 requests (-1), 0 B -&gt; 0 B.</li></ul></div><div class="grid grid-4" style="margin-top:16px;"><div class="card"><div class="stat-label">Requests</div><div class="stat-value">2 &rarr; 1</div><div class="subtitle">-1</div></div><div class="card"><div class="stat-label">Body Volume</div><div class="stat-value">0 B &rarr; 0 B</div><div class="subtitle">0 B</div></div><div class="card"><div class="stat-label">Fields Added / Removed</div><div class="stat-value">+0 / -0</div></div><div class="card"><div class="stat-label">Domains Added / Removed</div><div class="stat-value">+0 / -0</div></div></div><h2 class="section-title">Domain Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Domain</th><th>Vendor</th><th>Category</th><th>Purpose</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No domain additions or removals (1 unchanged).</td></tr></tbody></table></div><h2 class="section-title">Collected Field Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Field Path</th><th>Source</th><th>Category</th><th>Sample (Clean-Room)</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No field schema changes detected.</td></tr></tbody></table></div></div>
+    <footer>Clean-room isolated captures with zero real user data. Generated by Glassbox (Rust).</footer>
+  </div>
+  <script>
+document.querySelectorAll('[data-set-view]').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var mode=btn.getAttribute('data-set-view');
+    document.documentElement.dataset.view=mode;
+    try{localStorage.setItem('glassbox-view',mode);}catch(e){}
+  });
+});
+</script>
+</body>
+</html>

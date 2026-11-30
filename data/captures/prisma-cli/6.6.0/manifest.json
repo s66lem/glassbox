@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "1.0",
+  "runId": "prisma-cli-6.6.0-617dda7b",
+  "appSlug": "prisma-cli",
+  "appName": "Prisma CLI",
+  "appKind": "cli",
+  "version": "6.6.0",
+  "capturedAt": "2026-11-30T02:28:27.899354900+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "runtime": "rust-0.1.0",
+  "proxyBackend": "builtin-rust-mitm",
+  "tlsMode": "ca_verified",
+  "cleanRoom": {
+    "isolatedHome": true,
+    "zeroUserData": true,
+    "caFingerprintSha256": "C5:AD:6E:F7:28:32:06:6D:09:FA:F8:7A:57:17:A9:72:EC:9E:1F:F3:9B:5C:29:24:66:0E:48:8B:60:5D:BD:A2"
+  },
+  "scenarios": [
+    {
+      "name": "version-check",
+      "command": "prisma.cmd --version",
+      "startedAt": "2026-11-30T02:28:21.975791600+00:00",
+      "durationMs": 3123,
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "name": "validate-schema",
+      "command": "prisma.cmd validate",
+      "startedAt": "2026-11-30T02:28:25.901795200+00:00",
+      "durationMs": 1026,
+      "exitCode": 0,
+      "timedOut": false
+    }
+  ],
+  "totalRequests": 1,
+  "totalRequestBytes": 0,
+  "recordsFile": "records.jsonl"
+}

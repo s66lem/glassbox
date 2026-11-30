@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "1.0",
+  "runId": "astro-cli-5.7.0-3cccdf8c",
+  "appSlug": "astro-cli",
+  "appName": "Astro CLI",
+  "appKind": "cli",
+  "version": "5.7.0",
+  "capturedAt": "2026-11-30T02:36:47.615331900+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "runtime": "rust-0.1.0",
+  "proxyBackend": "builtin-rust-mitm",
+  "tlsMode": "ca_verified",
+  "cleanRoom": {
+    "isolatedHome": true,
+    "zeroUserData": true,
+    "caFingerprintSha256": "15:A7:B3:2D:1F:D7:62:DC:DE:FE:AD:DE:59:99:D1:7A:99:01:17:6C:15:09:4B:4E:08:C2:76:B5:20:5E:5C:E9"
+  },
+  "scenarios": [
+    {
+      "name": "info",
+      "command": "astro.cmd info",
+      "startedAt": "2026-11-30T02:36:38.048290400+00:00",
+      "durationMs": 2072,
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "name": "build-minimal",
+      "command": "astro.cmd build",
+      "startedAt": "2026-11-30T02:36:40.937578900+00:00",
+      "durationMs": 3845,
+      "exitCode": 1,
+      "timedOut": false
+    }
+  ],
+  "totalRequests": 1,
+  "totalRequestBytes": 788,
+  "recordsFile": "records.jsonl"
+}

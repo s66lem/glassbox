@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="gb-tile-bg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#1c1c22"/>
+      <stop offset="100%" stop-color="#09090c"/>
+    </linearGradient>
+    <linearGradient id="gb-tile-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="gb-solid-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f4f4f5"/>
+      <stop offset="100%" stop-color="#d4d4d8"/>
+    </linearGradient>
+    <linearGradient id="gb-solid-left" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#a1a1aa"/>
+      <stop offset="100%" stop-color="#52525b"/>
+    </linearGradient>
+    <linearGradient id="gb-glass-right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="gb-glass-edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="gb-glow" cx="62%" cy="52%" r="36%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="gb-right-clip">
+      <rect x="32" y="0" width="32" height="64"/>
+    </clipPath>
+    <clipPath id="gb-hex-clip">
+      <polygon points="32,9 53,21 53,43 32,55 11,43 11,21"/>
+    </clipPath>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#gb-tile-bg)" stroke="url(#gb-tile-rim)" stroke-width="1.5"/>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#gb-glow)"/>
+  <!-- Right transparent glass half revealing the faceted interior core -->
+  <g clip-path="url(#gb-right-clip)">
+    <polygon points="32,9 53,21 53,43 32,55 11,43 11,21" fill="url(#gb-glass-right)"/>
+    <polygon points="32,20 43,26.3 43,38.7 32,45 21,38.7 21,26.3" fill="#38bdf8"/>
+    <polygon points="32,20 43,26.3 32,32.5 21,26.3" fill="#e0f2fe"/>
+    <polygon points="32,32.5 43,26.3 43,38.7 32,45" fill="#0284c7"/>
+    <g clip-path="url(#gb-hex-clip)">
+      <polygon points="32,16 54,4 58,12 32,28" fill="#ffffff" fill-opacity="0.16"/>
+    </g>
+    <polygon points="32,9 53,21 53,43 32,55 11,43 11,21" fill="none" stroke="url(#gb-glass-edge)" stroke-width="2.4" stroke-linejoin="round"/>
+    <line x1="32" y1="32" x2="53" y2="21" stroke="#bae6fd" stroke-opacity="0.7" stroke-width="1.5"/>
+  </g>
+  <!-- Left solid machined monolith half -->
+  <polygon points="32,9 32,32 11,21" fill="url(#gb-solid-top)"/>
+  <polygon points="11,21 32,32 32,55 11,43" fill="url(#gb-solid-left)"/>
+  <line x1="11" y1="21" x2="32" y2="32" stroke="#ffffff" stroke-opacity="0.65" stroke-width="1.2"/>
+  <line x1="32" y1="9" x2="32" y2="55" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

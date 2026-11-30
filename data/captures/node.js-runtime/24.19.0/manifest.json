@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "1.0",
+  "runId": "node.js-runtime-24.19.0-f7085a3d",
+  "appSlug": "node.js-runtime",
+  "appName": "Node.js Runtime",
+  "appKind": "cli",
+  "version": "24.19.0",
+  "capturedAt": "2026-11-30T04:19:41.318731+00:00",
+  "platform": "windows",
+  "arch": "x86_64",
+  "runtime": "rust-0.1.0",
+  "proxyBackend": "builtin-rust-mitm",
+  "tlsMode": "ca_verified",
+  "cleanRoom": {
+    "isolatedHome": true,
+    "isolationLevel": "env_sandbox",
+    "osContainer": false,
+    "caFingerprintSha256": "70:93:5C:27:6B:DC:32:04:52:11:6B:F2:E1:D7:12:09:07:29:E6:40:CC:6C:41:44:4A:86:D1:4B:1E:D8:4C:EE"
+  },
+  "scenarios": [
+    {
+      "name": "audit",
+      "command": "node -v",
+      "startedAt": "2026-11-30T04:19:40.517153600+00:00",
+      "durationMs": 44,
+      "exitCode": 0,
+      "timedOut": false
+    }
+  ],
+  "totalRequests": 0,
+  "totalRequestBytes": 0,
+  "truncatedRecords": 0,
+  "recordsFile": "records-node.js-runtime-24.19.0-f7085a3d.jsonl"
+}

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en" data-view="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Astro CLI v5.5.0 X-Ray — Glassbox</title>
+  <link rel="icon" href="../../icon.svg" type="image/svg+xml">
+  <script>try{var v=localStorage.getItem('glassbox-view');if(v==='tech'||v==='normal'){document.documentElement.dataset.view=v;}}catch(e){}</script>
+  <style>
+:root {
+  --bg: #070d1f;
+  --surface: #0e1933;
+  --surface-alt: #132245;
+  --border: #1e335c;
+  --text: #e6eefc;
+  --muted: #8fa6cc;
+  --accent: #22d3ee;
+  --accent-2: #38bdf8;
+  --clean: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+* { box-sizing: border-box; }
+html[data-view="normal"] .view-tech { display: none !important; }
+html[data-view="tech"] .view-normal { display: none !important; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: radial-gradient(circle at top right, #112240 0%, var(--bg) 52%);
+  color: var(--text);
+  line-height: 1.55;
+  min-height: 100vh;
+}
+a { color: var(--accent-2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
+.container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+header.nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 26px;
+}
+.brand { display: flex; align-items: center; gap: 12px; color: var(--text); font-weight: 700; font-size: 1.15rem; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+.view-toggle {
+  display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px; gap: 2px;
+}
+.view-btn {
+  appearance: none; border: 0; background: transparent; color: var(--muted);
+  padding: 6px 14px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+}
+html[data-view="normal"] .view-btn[data-set-view="normal"],
+html[data-view="tech"] .view-btn[data-set-view="tech"] {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent));
+  color: #061024;
+}
+.subtitle { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+.grid { display: grid; gap: 16px; }
+.grid-4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); }
+.card {
+  background: rgba(14, 25, 51, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+.banner {
+  border-left: 4px solid var(--accent);
+  background: rgba(19, 34, 69, 0.88);
+}
+.banner-safe { border-left-color: var(--clean); }
+.banner-watch { border-left-color: var(--warn); }
+.banner-concerning { border-left-color: var(--danger); }
+.banner-inconclusive { border-left-color: var(--muted); }
+.stat-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.stat-value { font-size: 1.55rem; font-weight: 700; margin-top: 4px; color: var(--text); }
+.badge {
+  display: inline-block; padding: 3px 10px; border-radius: 999px;
+  font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase;
+  border: 1px solid transparent; white-space: nowrap;
+}
+.badge-clean { background: rgba(52, 211, 153, 0.14); color: var(--clean); border-color: rgba(52, 211, 153, 0.35); }
+.badge-info { background: rgba(56, 189, 248, 0.14); color: var(--accent-2); border-color: rgba(56, 189, 248, 0.35); }
+.badge-warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.badge-danger { background: rgba(251, 113, 133, 0.14); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+.badge-muted { background: rgba(143, 166, 204, 0.12); color: var(--muted); border-color: rgba(143, 166, 204, 0.28); }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
+tr:last-child td { border-bottom: none; }
+.section-title { font-size: 1.05rem; margin: 26px 0 12px; }
+.disclosure-item {
+  border-left: 3px solid var(--accent);
+  padding: 12px 15px; background: var(--surface-alt); border-radius: 8px; margin-bottom: 10px;
+}
+.disclosure-high { border-left-color: var(--danger); }
+.disclosure-medium { border-left-color: var(--warn); }
+.disclosure-low { border-left-color: var(--accent-2); }
+.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+input[type="search"] {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+}
+.diff-add { color: var(--danger); font-weight: 600; }
+.diff-rem { color: var(--clean); font-weight: 600; }
+.plain-list { margin: 8px 0 0; padding-left: 20px; }
+.plain-list li { margin-bottom: 6px; }
+footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.82rem; }
+</style>
+</head>
+<body>
+  <div class="container">
+    <header class="nav">
+      <a class="brand" href="../../index.html">
+        <img src="../../icon.svg" alt="Glassbox">
+        <span>Glassbox</span>
+      </a>
+      <div class="view-toggle" role="group" aria-label="View mode">
+        <button type="button" class="view-btn" data-set-view="normal">Normal</button>
+        <button type="button" class="view-btn" data-set-view="tech">Technical</button>
+      </div>
+    </header>
+<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;"><div><h1 style="margin:0;">Astro CLI <code style="color:var(--accent);">v5.5.0</code></h1><p class="subtitle view-normal">Clean-room privacy check (no personal data on test machine)</p><p class="subtitle view-tech">Kind: cli · Platform: windows/x86_64 · Health: degraded · Backend: builtin-rust-mitm</p></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="badge badge-danger mono" style="font-weight:700;">34*/100 · F</span><span class="badge badge-danger view-normal" style="font-size:0.86rem;padding:6px 14px;">Collects Hardware &amp; Usage (Partial result)</span><span class="badge badge-danger view-tech" style="font-size:0.85rem;padding:6px 14px;">Telemetry: heavy</span></div></div>
+<div class="view-normal"><div class="card banner banner-concerning" style="margin-top:18px;"><div class="stat-label">Bottom Line</div><p style="margin:6px 0 0;font-size:1.06rem;">Astro CLI sends hardware fingerprint details, tracking IDs, and usage activity back to Astro by default. Note: part of the test exited early, so additional activity may not have been captured.</p><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;"><span class="badge badge-muted mono" style="font-size:0.75rem;">-24 Hardware fingerprint (6 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-11 Tracking IDs (2 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-9 Usage activity (3 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-6 System/environment info (8 fields)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-8 Telemetry server (1)</span><span class="badge badge-muted mono" style="font-size:0.75rem;">-8 Partial capture (incomplete run)</span></div></div><h2 class="section-title">Who It Talks To</h2><div class="disclosure-item disclosure-high"><div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;"><strong>Astro</strong><span class="badge badge-danger">telemetry</span></div><div>Sent your computer&#39;s hardware details, a tracking ID, which commands you ran, and your operating system and app version to Astro for usage reporting (once).</div></div><h2 class="section-title">What It Sends</h2><div class="grid grid-2"><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Personal Info</strong><span class="badge badge-clean">None detected</span></div><p class="subtitle" style="margin-top:8px;">No emails, usernames, or personal file paths were sent.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Your Computer &amp; Hardware</strong><span class="badge badge-danger">Hardware fingerprint sent</span></div><p class="subtitle" style="margin-top:8px;">Shares identifying hardware traits such as CPU model, memory size, or a unique machine signature.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>Tracking IDs</strong><span class="badge badge-warn">Uses tracking IDs</span></div><p class="subtitle" style="margin-top:8px;">Attaches an anonymous ID so multiple runs can be linked together over time.</p></div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>What You Did</strong><span class="badge badge-warn">Logs activity</span></div><p class="subtitle" style="margin-top:8px;">Reports which commands you ran and high-level project/configuration metadata.</p></div></div><h2 class="section-title">What Changed Between Versions</h2><div class="grid grid-2"><a class="card" style="display:block;color:inherit;" href="../../diffs/astro-cli/5.5.0-to-5.7.0-cef35063f6ddad42.html"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>v5.5.0 &rarr; v5.7.0</strong><span class="badge badge-muted">Could not compare</span></div><p class="subtitle" style="margin-top:8px;">We couldn&#39;t fairly compare v5.5.0 and v5.7.0 because one of the tests hit an error.</p></a></div><h2 class="section-title">What You Can Do</h2><div class="card">Look for a telemetry or usage-sharing opt-out in the app&#39;s settings, or block these servers in your firewall if you prefer privacy.</div></div>
+<div class="view-tech"><div class="grid grid-4" style="margin-top:20px;"><div class="card"><div class="stat-label">Requests</div><div class="stat-value">1</div></div><div class="card"><div class="stat-label">Outbound Body Bytes</div><div class="stat-value">788 B</div></div><div class="card"><div class="stat-label">Domains (Telemetry)</div><div class="stat-value">1 (1)</div></div><div class="card"><div class="stat-label">Decoded Fields</div><div class="stat-value">27</div></div></div><h2 class="section-title">Capture Health &amp; Scenarios</h2><div class="card" style="overflow-x:auto;"><div style="margin-bottom:10px;">Run Health: <span class="badge badge-warn">degraded</span></div><ul class="plain-list" style="color:var(--warn);"><li>Scenario &quot;build-minimal&quot; exited with error code -1073740791.</li></ul><table><thead><tr><th>Scenario</th><th>Command</th><th>Exit Code</th><th>Duration</th></tr></thead><tbody><tr><td><code>info</code></td><td><code>astro.cmd info</code></td><td><code>0</code></td><td>1871 ms</td></tr><tr><td><code>build-minimal</code></td><td><code>astro.cmd build</code></td><td><code>-1073740791</code></td><td>3512 ms</td></tr></tbody></table></div><h2 class="section-title">Technical Disclosures</h2><div class="disclosure-item disclosure-high"><div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;"><strong><code>telemetry.astro.build</code></strong><span class="badge badge-danger">telemetry</span></div><div>Sends device/machine fingerprint data (`meta.cpuCount`, `meta.cpuModel`, `meta.cpuSpeed`); persistent or session tracking IDs (`context.anonymousId`, `context.anonymousSessionId`); command and feature usage behavior (`context.anonymousProjectId`, `events[].eventName`, `events[].payload.cliCommand`); OS, runtime, and version context (`header.user-agent`, `meta.astroVersion`, `meta.ciName`) to telemetry.astro.build (Astro — Astro CLI usage telemetry) across 1 request (788 B body).</div></div><h2 class="section-title">Version Diffs</h2><div class="grid grid-2"><a class="card" style="display:block;color:inherit;" href="../../diffs/astro-cli/5.5.0-to-5.7.0-cef35063f6ddad42.html"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><strong>5.5.0 &rarr; 5.7.0</strong><span class="badge badge-muted">INCONCLUSIVE</span></div><div class="subtitle">Run failed or scenarios mismatched (5.5.0 -&gt; 5.7.0) — no privacy conclusion</div></a></div><h2 class="section-title">Contacted Domains (1)</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Host</th><th>Vendor</th><th>Category</th><th>Requests</th><th>Body</th><th>Fields</th></tr></thead><tbody><tr><td><code>telemetry.astro.build</code><div style="color:var(--muted);font-size:0.8rem;">Astro CLI usage telemetry</div></td><td>Astro</td><td><span class="badge badge-info">telemetry</span></td><td>1</td><td>788 B</td><td>27</td></tr></tbody></table></div><h2 class="section-title">Endpoints &amp; Process Attribution (1)</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Endpoint</th><th>Formats / Encodings</th><th>Scenarios</th><th>Processes</th><th>Reqs</th></tr></thead><tbody><tr><td><code>POST https://telemetry.astro.build/api/v1/record</code></td><td><code>json (identity)</code></td><td><code>build-minimal</code></td><td><code>node.exe (pid 52800)</code></td><td>1</td></tr></tbody></table></div><h2 class="section-title">Normalized Payload &amp; Header Fields (27)</h2><div class="controls"><input type="search" id="field-filter" placeholder="Filter fields, categories, or hosts..." style="min-width:280px;"></div><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Field Path</th><th>Category</th><th>Source</th><th>Types</th><th>Entropy</th><th>Clean-Room Sample</th></tr></thead><tbody id="field-tbody"><tr data-field="meta.cpucount device_fingerprint telemetry.astro.build"><td><code>meta.cpuCount</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>number</code></td><td><code>0.00</code></td><td><code>32</code></td></tr><tr data-field="meta.cpumodel device_fingerprint telemetry.astro.build"><td><code>meta.cpuModel</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>string</code></td><td><code>3.82</code></td><td><code>AMD Ryzen 9 9950X3D 16-Core Processor          </code></td></tr><tr data-field="meta.cpuspeed device_fingerprint telemetry.astro.build"><td><code>meta.cpuSpeed</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>number</code></td><td><code>0.00</code></td><td><code>4300</code></td></tr><tr data-field="meta.isdocker device_fingerprint telemetry.astro.build"><td><code>meta.isDocker</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>boolean</code></td><td><code>0.00</code></td><td><code>false</code></td></tr><tr data-field="meta.iswsl device_fingerprint telemetry.astro.build"><td><code>meta.isWSL</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>boolean</code></td><td><code>0.00</code></td><td><code>false</code></td></tr><tr data-field="meta.memoryinmb device_fingerprint telemetry.astro.build"><td><code>meta.memoryInMb</code><div style="color:var(--muted);font-size:0.78rem;">Collects hardware or virtualization fingerprinting traits</div></td><td><span class="badge badge-danger">device_fingerprint</span></td><td><code>body</code></td><td><code>number</code></td><td><code>0.00</code></td><td><code>65187</code></td></tr><tr data-field="context.anonymousid session_tracking telemetry.astro.build"><td><code>context.anonymousId</code><div style="color:var(--muted);font-size:0.78rem;">Transmits a persistent cross-run tracking identifier</div></td><td><span class="badge badge-warn">session_tracking</span></td><td><code>body</code></td><td><code>string</code></td><td><code>3.74</code></td><td><code>ef359be962b50e039ca82527b33b945f66bada33b6d5499655dbc669dd214315</code></td></tr><tr data-field="context.anonymoussessionid session_tracking telemetry.astro.build"><td><code>context.anonymousSessionId</code><div style="color:var(--muted);font-size:0.78rem;">High-entropy opaque token or identifier</div></td><td><span class="badge badge-warn">session_tracking</span></td><td><code>body</code></td><td><code>string</code></td><td><code>3.83</code></td><td><code>1627579a12a88dba300546774bf47187dcf2bd28845d0ed4e690a524104e4898</code></td></tr><tr data-field="context.anonymousprojectid usage_behavior telemetry.astro.build"><td><code>context.anonymousProjectId</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>body</code></td><td><code>string</code></td><td><code>3.86</code></td><td><code>5f74d86991892b531cb9e85160371d10418e62047c8be967d693a1f286ffe1d8</code></td></tr><tr data-field="events[].eventname usage_behavior telemetry.astro.build"><td><code>events[].eventName</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>body</code></td><td><code>string</code></td><td><code>3.40</code></td><td><code>ASTRO_CLI_SESSION_STARTED</code></td></tr><tr data-field="events[].payload.clicommand usage_behavior telemetry.astro.build"><td><code>events[].payload.cliCommand</code><div style="color:var(--muted);font-size:0.78rem;">Reports commands run, feature usage, or project metadata</div></td><td><span class="badge badge-info">usage_behavior</span></td><td><code>body</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>build</code></td></tr><tr data-field="header.user-agent environment_context telemetry.astro.build"><td><code>header.user-agent</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>header</code></td><td><code>string</code></td><td><code>2.00</code></td><td><code>node</code></td></tr><tr data-field="meta.astroversion environment_context telemetry.astro.build"><td><code>meta.astroVersion</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>string</code></td><td><code>1.52</code></td><td><code>5.5.0</code></td></tr><tr data-field="meta.ciname environment_context telemetry.astro.build"><td><code>meta.ciName</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>null</code></td><td><code>0.00</code></td><td><code>null</code></td></tr><tr data-field="meta.isci environment_context telemetry.astro.build"><td><code>meta.isCI</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>boolean</code></td><td><code>0.00</code></td><td><code>false</code></td></tr><tr data-field="meta.nodeversion environment_context telemetry.astro.build"><td><code>meta.nodeVersion</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>string</code></td><td><code>2.52</code></td><td><code>24.19.0</code></td></tr><tr data-field="meta.systemarchitecture environment_context telemetry.astro.build"><td><code>meta.systemArchitecture</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>string</code></td><td><code>0.00</code></td><td><code>x64</code></td></tr><tr data-field="meta.systemplatform environment_context telemetry.astro.build"><td><code>meta.systemPlatform</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>win32</code></td></tr><tr data-field="meta.systemrelease environment_context telemetry.astro.build"><td><code>meta.systemRelease</code><div style="color:var(--muted);font-size:0.78rem;">Reports OS, runtime, CI, timezone, or application version metadata</div></td><td><span class="badge badge-info">environment_context</span></td><td><code>body</code></td><td><code>string</code></td><td><code>2.32</code></td><td><code>10.0.26300</code></td></tr><tr data-field="context.isgit other telemetry.astro.build"><td><code>context.isGit</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>boolean</code></td><td><code>0.00</code></td><td><code>false</code></td></tr><tr data-field="events[].payload.config.build other telemetry.astro.build"><td><code>events[].payload.config.build</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>empty_object</code></td><td><code>0.00</code></td><td><code>{}</code></td></tr><tr data-field="events[].payload.config.experimental other telemetry.astro.build"><td><code>events[].payload.config.experimental</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>empty_object</code></td><td><code>0.00</code></td><td><code>{}</code></td></tr><tr data-field="events[].payload.config.image other telemetry.astro.build"><td><code>events[].payload.config.image</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>empty_object</code></td><td><code>0.00</code></td><td><code>{}</code></td></tr><tr data-field="events[].payload.config.legacy other telemetry.astro.build"><td><code>events[].payload.config.legacy</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>empty_object</code></td><td><code>0.00</code></td><td><code>{}</code></td></tr><tr data-field="events[].payload.config.markdown other telemetry.astro.build"><td><code>events[].payload.config.markdown</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>empty_object</code></td><td><code>0.00</code></td><td><code>{}</code></td></tr><tr data-field="events[].payload.config.server other telemetry.astro.build"><td><code>events[].payload.config.server</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>boolean</code></td><td><code>0.00</code></td><td><code>true</code></td></tr><tr data-field="meta.viteversion other telemetry.astro.build"><td><code>meta.viteVersion</code><div style="color:var(--muted);font-size:0.78rem;">General payload field</div></td><td><span class="badge badge-muted">other</span></td><td><code>body</code></td><td><code>string</code></td><td><code>1.52</code></td><td><code>6.4.6</code></td></tr></tbody></table></div></div><script>(function(){var i=document.getElementById('field-filter');if(i){i.addEventListener('input',function(){var q=i.value.trim().toLowerCase();document.querySelectorAll('#field-tbody tr[data-field]').forEach(function(r){r.style.display=!q||r.dataset.field.indexOf(q)!==-1?'':'none';});});}})();</script>
+    <footer>Clean-room isolated captures with zero real user data. Generated by Glassbox (Rust).</footer>
+  </div>
+  <script>
+document.querySelectorAll('[data-set-view]').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var mode=btn.getAttribute('data-set-view');
+    document.documentElement.dataset.view=mode;
+    try{localStorage.setItem('glassbox-view',mode);}catch(e){}
+  });
+});
+</script>
+</body>
+</html>
