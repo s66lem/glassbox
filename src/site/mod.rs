@@ -127,12 +127,20 @@ fn push_diff_score_badge(out: &mut String, diff: &VersionDiff) {
     }
     if let (Some(fs), Some(ts)) = (diff.from_score, diff.to_score) {
         let delta = diff.score_delta.unwrap_or(ts as i16 - fs as i16);
+        if delta == 0
+            && matches!(
+                diff.verdict,
+                DiffVerdict::Improved | DiffVerdict::PrivacyRegression | DiffVerdict::NotableIncrease
+            )
+        {
+            return;
+        }
         let cls = if delta > 0 {
             "badge-clean"
         } else if delta < 0 {
             "badge-danger"
         } else {
-            "badge-info"
+            "badge-muted"
         };
         let sign = if delta > 0 {
             format!("+{delta}")
@@ -728,11 +736,17 @@ fn render_report_page(report: &TelemetryReport, related_diffs: &[&VersionDiff]) 
     )
 }
 
-fn render_diff_page(diff: &VersionDiff) -> String {
+fn render_diff_page(
+    diff: &VersionDiff,
+    existing_reports: &BTreeSet<(String, String)>,
+) -> String {
     let mut b = String::with_capacity(8_000);
+    let from_slug = diff.effective_from_slug();
+    let from_exists = existing_reports.contains(&(from_slug.to_string(), diff.from_version.clone()));
+    let to_exists = existing_reports.contains(&(diff.app_slug.clone(), diff.to_version.clone()));
     let from_href = format!(
         "../../apps/{}/{}.html",
-        safe_path_segment(diff.effective_from_slug()),
+        safe_path_segment(from_slug),
         safe_path_segment(&diff.from_version)
     );
     let to_href = format!(
@@ -746,22 +760,58 @@ fn render_diff_page(diff: &VersionDiff) -> String {
         push_esc(&mut b, diff.effective_from_name());
         b.push_str(" vs ");
         push_esc(&mut b, &diff.app_name);
-        let _ = write!(b, " Privacy Diff</h1><p class=\"subtitle\"><a href=\"{from_href}\">");
-        push_esc(&mut b, diff.effective_from_name());
-        b.push_str(" v");
-        push_esc(&mut b, &diff.from_version);
-        let _ = write!(b, "</a> &rarr; <a href=\"{to_href}\">");
-        push_esc(&mut b, &diff.app_name);
-        b.push_str(" v");
-        push_esc(&mut b, &diff.to_version);
-        b.push_str("</a></p></div>");
+        b.push_str(" Privacy Diff</h1><p class=\"subtitle\">");
+        if from_exists {
+            let _ = write!(b, "<a href=\"{from_href}\">");
+            push_esc(&mut b, diff.effective_from_name());
+            b.push_str(" v");
+            push_esc(&mut b, &diff.from_version);
+            b.push_str("</a>");
+        } else {
+            b.push_str("<span>");
+            push_esc(&mut b, diff.effective_from_name());
+            b.push_str(" v");
+            push_esc(&mut b, &diff.from_version);
+            b.push_str("</span>");
+        }
+        b.push_str(" &rarr; ");
+        if to_exists {
+            let _ = write!(b, "<a href=\"{to_href}\">");
+            push_esc(&mut b, &diff.app_name);
+            b.push_str(" v");
+            push_esc(&mut b, &diff.to_version);
+            b.push_str("</a>");
+        } else {
+            b.push_str("<span>");
+            push_esc(&mut b, &diff.app_name);
+            b.push_str(" v");
+            push_esc(&mut b, &diff.to_version);
+            b.push_str("</span>");
+        }
+        b.push_str("</p></div>");
     } else {
         push_esc(&mut b, &diff.app_name);
-        let _ = write!(b, " Privacy Diff</h1><p class=\"subtitle\"><a href=\"{from_href}\">v");
-        push_esc(&mut b, &diff.from_version);
-        let _ = write!(b, "</a> &rarr; <a href=\"{to_href}\">v");
-        push_esc(&mut b, &diff.to_version);
-        b.push_str("</a></p></div>");
+        b.push_str(" Privacy Diff</h1><p class=\"subtitle\">");
+        if from_exists {
+            let _ = write!(b, "<a href=\"{from_href}\">v");
+            push_esc(&mut b, &diff.from_version);
+            b.push_str("</a>");
+        } else {
+            b.push_str("<span>v");
+            push_esc(&mut b, &diff.from_version);
+            b.push_str("</span>");
+        }
+        b.push_str(" &rarr; ");
+        if to_exists {
+            let _ = write!(b, "<a href=\"{to_href}\">v");
+            push_esc(&mut b, &diff.to_version);
+            b.push_str("</a>");
+        } else {
+            b.push_str("<span>v");
+            push_esc(&mut b, &diff.to_version);
+            b.push_str("</span>");
+        }
+        b.push_str("</p></div>");
     }
     b.push_str("<div style=\"display:flex;align-items:center;gap:8px;flex-wrap:wrap;\">");
     push_diff_score_badge(&mut b, diff);
@@ -1634,6 +1684,50 @@ pub fn load_deduplicated_reports(reports_dir: &Path) -> Result<Vec<TelemetryRepo
     Ok(deduplicate_reports(collect_json_files(reports_dir)?))
 }
 
+/// Leniently loads and deduplicates `TelemetryReport` files under `reports_dir`,
+/// skipping and reporting individual unreadable or malformed files instead of aborting.
+pub fn load_deduplicated_reports_lenient(
+    reports_dir: &Path,
+) -> (Vec<TelemetryReport>, Vec<String>) {
+    let mut reports = Vec::new();
+    let mut warnings = Vec::new();
+    if !reports_dir.exists() {
+        return (reports, warnings);
+    }
+    let mut stack = vec![reports_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(err) => {
+                warnings.push(format!("Could not read {}: {err}", dir.display()));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                match fs::read_to_string(&p) {
+                    Ok(content) => match serde_json::from_str::<TelemetryReport>(&content) {
+                        Ok(rep) => reports.push(rep),
+                        Err(err) => warnings.push(format!(
+                            "Skipped malformed report {}: {err}",
+                            p.display()
+                        )),
+                    },
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => warnings.push(format!(
+                        "Skipped unreadable report {}: {err}",
+                        p.display()
+                    )),
+                }
+            }
+        }
+    }
+    (deduplicate_reports(reports), warnings)
+}
+
 /// Deduplicates loaded reports by canonical `(app_slug, version)`, keeping the newest `generated_at`.
 pub fn deduplicate_reports(reports: Vec<TelemetryReport>) -> Vec<TelemetryReport> {
     let mut best: BTreeMap<(String, String), TelemetryReport> = BTreeMap::new();
@@ -1909,13 +2003,17 @@ fn build_static_site_locked(
             pages_written += 1;
         }
 
+        let existing_reports: BTreeSet<(String, String)> = reports
+            .iter()
+            .map(|r| (r.app_slug.clone(), r.version.clone()))
+            .collect();
         for diff in &diffs {
             let slug_seg = safe_path_segment(&diff.app_slug);
             let stem = diff_file_stem(diff);
             let diff_dir = staging_dir.join("diffs").join(&slug_seg);
             create_dir_all_durable(&diff_dir)?;
             let out_path = diff_dir.join(format!("{stem}.html"));
-            let html = render_diff_page(diff);
+            let html = render_diff_page(diff, &existing_reports);
             let sha = write_dedup_asset(&objects_dir, &out_path, "html", html.as_bytes())?;
             let rel = format!("diffs/{slug_seg}/{stem}.html");
             expected_pages.push(rel.clone());
@@ -1992,6 +2090,18 @@ fn is_safe_manifest_rel_path(rel: &str) -> bool {
     saw_any
 }
 
+fn extract_generation_id(idx: &str) -> Option<&str> {
+    let meta_prefix = "<meta name=\"glassbox-generation\" content=\"";
+    let meta_pos = idx.find(meta_prefix)?;
+    let meta_rest = &idx[meta_pos + meta_prefix.len()..];
+    let meta_end = meta_rest.find('"')?;
+    let gen_id = &meta_rest[..meta_end];
+    if gen_id.is_empty() || !gen_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(gen_id)
+}
+
 /// Strictly verifies that the published `site/index.html` is intact (non-empty, matching the
 /// sealed `indexSha256` in `.committed.json`), declares an explicit generation ID, references a
 /// committed generation whose `.committed.json` manifest is complete and non-empty (including
@@ -2010,18 +2120,9 @@ pub fn verify_published_site(site_dir: &Path) -> bool {
     if !idx.trim_end().ends_with("</html>") {
         return false;
     }
-    let meta_prefix = "<meta name=\"glassbox-generation\" content=\"";
-    let Some(meta_pos) = idx.find(meta_prefix) else {
+    let Some(gen_id) = extract_generation_id(idx) else {
         return false;
     };
-    let meta_rest = &idx[meta_pos + meta_prefix.len()..];
-    let Some(meta_end) = meta_rest.find('"') else {
-        return false;
-    };
-    let gen_id = &meta_rest[..meta_end];
-    if gen_id.is_empty() || !gen_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return false;
-    }
 
     let gen_dir = site_dir.join("gens").join(gen_id);
     let Ok(marker_bytes) = fs::read(gen_dir.join(".committed.json")) else {
@@ -2071,7 +2172,9 @@ pub fn verify_published_site(site_dir: &Path) -> bool {
         if page_bytes.is_empty() || sha256_hex(&page_bytes) != expected_page_sha {
             return false;
         }
-        manifest_pages.insert(rel);
+        if !manifest_pages.insert(rel) {
+            return false;
+        }
     }
     if !manifest_pages.contains("index.html") {
         return false;
@@ -2308,16 +2411,59 @@ pub(crate) fn delete_report_and_rebuild(
             return Err(err);
         }
     }
-    let mut cleanup = Ok(());
+    // Best-effort purge of superseded generations and unreferenced objects so deleted snapshot
+    // pages do not remain accessible on disk or in static deployments.
+    if let Ok(idx_html) = fs::read_to_string(&index_path) {
+        if let Some(active_gen) = extract_generation_id(&idx_html) {
+            let gens_dir = site_dir.join("gens");
+            if let Ok(entries) = fs::read_dir(&gens_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_str() != Some(active_gen) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            let marker_path = gens_dir.join(active_gen).join(".committed.json");
+            if let Ok(raw) = fs::read_to_string(&marker_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let mut live_hashes: BTreeSet<String> = BTreeSet::new();
+                    if let Some(digests) = val.get("pageDigests").and_then(|v| v.as_object()) {
+                        for h in digests.values().filter_map(|v| v.as_str()) {
+                            live_hashes.insert(h.to_string());
+                        }
+                    }
+                    if let Ok(icon_bytes) = fs::read(site_dir.join("icon.svg")) {
+                        live_hashes.insert(sha256_hex(&icon_bytes));
+                    }
+                    if let Ok(objs) = fs::read_dir(site_dir.join("objects")) {
+                        for obj in objs.flatten() {
+                            let p = obj.path();
+                            let keep = p
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|stem| live_hashes.contains(stem));
+                            if !keep {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (path, backup) in staged {
-        if let Err(err) = fs::remove_file(backup)
+        if let Err(err) = fs::remove_file(&backup)
             .map_err(anyhow::Error::from)
             .and_then(|()| path.parent().map_or(Ok(()), sync_parent_dir))
         {
-            cleanup = Err(err);
+            eprintln!(
+                "[warn] Snapshot unpublished, but cleanup of {} failed: {err}",
+                backup.display()
+            );
         }
     }
-    cleanup.context("Snapshot was unpublished but report cleanup failed")?;
     Ok(true)
 }
 

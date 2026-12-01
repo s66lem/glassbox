@@ -148,6 +148,7 @@ pub fn diff_telemetry_reports(
         .collect();
 
     let mut type_changed = Vec::new();
+    let mut sensitive_host_expansions: Vec<(String, Vec<String>)> = Vec::new();
     for (k, to_f) in &to_fields {
         if let Some(from_f) = from_fields.get(k) {
             if from_f.types != to_f.types {
@@ -157,6 +158,24 @@ pub fn diff_telemetry_reports(
                     to_types: to_f.types.clone(),
                     category: to_f.category,
                 });
+            }
+            if to_f.category.is_high_sensitivity() {
+                let from_hosts: BTreeSet<String> = from_f
+                    .hosts
+                    .iter()
+                    .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .collect();
+                let new_hosts: Vec<String> = to_f
+                    .hosts
+                    .iter()
+                    .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|h| !from_hosts.contains(h))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if !new_hosts.is_empty() {
+                    sensitive_host_expansions.push((to_f.path.clone(), new_hosts));
+                }
             }
         }
     }
@@ -199,12 +218,16 @@ pub fn diff_telemetry_reports(
         DiffVerdict::Inconclusive
     } else if from_requests == 0 && to_requests == 0 {
         DiffVerdict::Clean
-    } else if !new_telemetry_domains.is_empty() || !added_sensitive_fields.is_empty() {
+    } else if !new_telemetry_domains.is_empty()
+        || !added_sensitive_fields.is_empty()
+        || !sensitive_host_expansions.is_empty()
+    {
         DiffVerdict::PrivacyRegression
     } else if !added_domains.is_empty() || cadence_spike || added_fields.len() >= 3 {
         DiffVerdict::NotableIncrease
     } else if added_domains.is_empty()
         && added_fields.is_empty()
+        && sensitive_host_expansions.is_empty()
         && (!removed_telemetry_domains.is_empty()
             || !removed_sensitive_fields.is_empty()
             || !removed_domains.is_empty()
@@ -217,6 +240,7 @@ pub fn diff_telemetry_reports(
         && added_fields.is_empty()
         && removed_fields.is_empty()
         && type_changed.is_empty()
+        && sensitive_host_expansions.is_empty()
         && request_delta == 0
     {
         DiffVerdict::Unchanged
@@ -233,6 +257,22 @@ pub fn diff_telemetry_reports(
         }
         plain_highlights.push(
             "One of the versions did not finish running properly during testing, so comparing them could be misleading."
+                .to_string(),
+        );
+    }
+
+    if !sensitive_host_expansions.is_empty() {
+        let details = sensitive_host_expansions
+            .iter()
+            .take(5)
+            .map(|(path, hosts)| format!("`{path}` -> {}", hosts.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        highlights.push(format!(
+            "Existing sensitive fields expanded to additional hosts: {details}."
+        ));
+        plain_highlights.push(
+            "Sensitive data that was previously sent to fewer destinations is now shared with additional servers."
                 .to_string(),
         );
     }

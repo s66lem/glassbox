@@ -22,13 +22,22 @@ fn uuid_re() -> &'static Regex {
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").unwrap())
+    // Require an alphabetic TLD (2..=24) so npm/SDK package versions like `lodash@4.17.21`
+    // or `sentry.javascript.node@7.100.0` are never misclassified as user emails.
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$").unwrap())
 }
 
 fn home_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)").unwrap()
+        Regex::new(r"(?i)(?:/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:[/\\]Users[/\\][^/\\\s]+)").unwrap()
+    })
+}
+
+fn url_or_iso_timestamp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:https?://|wss?://|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})").unwrap()
     })
 }
 
@@ -40,16 +49,6 @@ fn compiled_field_rules() -> &'static CompiledFieldRules {
                 r"(?i)(^|[._-])enduser\.id([._-]|$)",
                 FieldRiskCategory::UserIdentity,
                 "Collects an end-user identifier",
-            ),
-            (
-                r"(?i)(^|[._-])(host|device)\.id([._-]|$)",
-                FieldRiskCategory::DeviceFingerprint,
-                "Transmits a persistent host or device identifier",
-            ),
-            (
-                r"(?i)(^|[._-])(host\.arch|os\.(type|version)|service\.name|telemetry\.sdk)([._-]|$)",
-                FieldRiskCategory::EnvironmentContext,
-                "Identifies the host environment, service, or telemetry SDK",
             ),
             (
                 r"(?i)(^|[._-])(email|e_mail|user_?email|author_?email)([._-]|$)",
@@ -65,6 +64,11 @@ fn compiled_field_rules() -> &'static CompiledFieldRules {
                 r"(?i)(^|[._-])(home_?dir|cwd|working_?dir|file_?path|project_?path)([._-]|$)",
                 FieldRiskCategory::UserIdentity,
                 "May expose local filesystem paths or usernames",
+            ),
+            (
+                r"(?i)(^|[._-])(host|device)\.id([._-]|$)",
+                FieldRiskCategory::DeviceFingerprint,
+                "Transmits a persistent host or device identifier",
             ),
             (
                 r"(?i)(^|[._-])(machine_?id|device_?id|hardware_?id|hw_?id|hwid|signature|mac_?addr|host_?name|hostname|computer_?name)([._-]|$)",
@@ -90,6 +94,11 @@ fn compiled_field_rules() -> &'static CompiledFieldRules {
                 r"(?i)(^|[._-])(command|cli_?command|npm-command|subcommand|event|event_?name|action|operation|feature|features|flag|flags|experiment|schema_?hash|schema_?providers|schema_?generators_?providers|project_?hash|project_?id|anonymous_?project_?id|cli_?path_?hash|repo_?hash|package_?manager|generator|provider|binary_?targets|error|exception|stack|duration|elapsed|exit_?code|success|failed)([._-]|$)",
                 FieldRiskCategory::UsageBehavior,
                 "Reports commands run, feature usage, or project metadata",
+            ),
+            (
+                r"(?i)(^|[._-])(host\.arch|os\.(type|version)|service\.name|telemetry\.sdk)([._-]|$)",
+                FieldRiskCategory::EnvironmentContext,
+                "Identifies the host environment, service, or telemetry SDK",
             ),
             (
                 r"(?i)(^|[._-])(os|os_?name|os_?version|os_?release|system_?platform|system_?release|system_?architecture|platform|arch|architecture|node_?version|runtime|version|cli_?version|cli_?install_?type|app_?version|astro_?version|checkpoint_?version|product|sdk|locale|language|lang|timezone|tz|local_?timestamp|ci|ci_?name|npm-in-ci|is_?ci|is_?tty|shell|editor|ide|user-agent|distro)([._-]|$)",
@@ -155,6 +164,7 @@ pub fn classify_field(
         if s.len() >= 24
             && s.len() <= 128
             && !s.chars().any(char::is_whitespace)
+            && !url_or_iso_timestamp_re().is_match(s)
             && max_entropy >= 3.6
         {
             return FieldClassification {

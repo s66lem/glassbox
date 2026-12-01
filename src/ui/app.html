@@ -563,7 +563,61 @@
     }
     .grade-filter:hover, .grade-filter[aria-pressed="true"] { background: #27272a; color: var(--text); }
     .filter-empty { margin-bottom: 12px; }
-    #btn-delete-confirm { color: #fca5a5; }
+    #btn-delete:hover { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; background: rgba(239, 68, 68, 0.08); }
+    .btn-danger {
+      appearance: none;
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      font-family: var(--font-sans);
+      font-weight: 600;
+      font-size: 12px;
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.24); border-color: rgba(239, 68, 68, 0.7); color: #fecaca; }
+    .btn-danger:disabled { opacity: 0.4; cursor: not-allowed; }
+    .modal-bg {
+      position: fixed;
+      inset: 38px 0 0 0;
+      background: rgba(0, 0, 0, 0.6);
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal {
+      width: min(400px, 92vw);
+      background: #111114;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .shortcut-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .shortcut-row:last-child { border-bottom: none; }
+    kbd {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: #18181b;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+    }
     .link { color: var(--text); text-decoration: underline; text-decoration-color: rgba(255,255,255,0.28); cursor: pointer; }
     .link:hover { text-decoration-color: var(--text); }
     .toast {
@@ -639,8 +693,8 @@
         </div>
         <div class="sb-scroll" id="sidebar-list"></div>
         <div class="sb-footer">
-          <span>Isolated profile</span>
-          <button type="button" class="sb-shortcut-btn" id="btn-shortcuts" title="T: Plain/Technical · N: Check app · /: Search · Esc: Back">Shortcuts</button>
+          <span>Clean-room sandbox</span>
+          <button type="button" class="sb-shortcut-btn" id="btn-shortcuts" title="Keyboard shortcuts (?)">Shortcuts</button>
         </div>
       </aside>
 
@@ -655,6 +709,7 @@
   </div>
 
   <div id="drawer-host"></div>
+  <div id="modal-host"></div>
   <div id="toast-host"></div>
 
   <script>
@@ -843,7 +898,10 @@
     function diffScorePillHtml(d) {
       if (d.verdict === "inconclusive" || typeof d.fromScore !== "number" || typeof d.toScore !== "number") return "";
       const delta = typeof d.scoreDelta === "number" ? d.scoreDelta : (d.toScore - d.fromScore);
-      const cls = delta > 0 ? "score-a" : (delta < 0 ? "score-f" : "score-b");
+      if (delta === 0 && (d.verdict === "improved" || d.verdict === "privacy_regression" || d.verdict === "notable_increase")) {
+        return "";
+      }
+      const cls = delta > 0 ? "score-a" : (delta < 0 ? "score-f" : "score-na");
       const sign = delta > 0 ? `+${delta}` : `${delta}`;
       return `<span class="score-pill ${cls}" title="Privacy score change">${d.fromScore} → ${d.toScore} (${sign})</span>`;
     }
@@ -1183,28 +1241,42 @@
     }
 
     function requestToCurl(rec) {
-      // Single-quoted POSIX shell arguments keep captured values literal.
+      // Single-quoted POSIX shell arguments (bash/zsh) keep captured values literal.
       const clean = (v) => String(v || "").replace(/[\r\n\0]/g, "");
       const quote = (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
-      const secretHeader = /^(authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|api-key|access-token|refresh-token|x-token)$/i;
-      const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
-      const redactUrl = (u) => clean(u).replace(/([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|sentry[-_]?(?:key|secret))=)[^&\s#]{6,}/gi, "$1<REDACTED>");
+      const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-token|x-[a-z0-9-]+-token|api-key|access-token|refresh-token|client-secret|private-key|password)$/i;
+      const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
+      const bodySecretKey = /"(?:password|passwd|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|private[_-]?key|jwt|token|authorization|dsn|sentry[_-]?key)"\s*:\s*"[^"]{4,}"/i;
+      const redactUrl = (u) => clean(u)
+        .replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/i, "$1<REDACTED>@")
+        .replace(/([?&#](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sentry[-_]?(?:key|secret)|sig|signature)=)[^&\s#]{4,}/gi, "$1<REDACTED>");
       const framing = /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i;
       const method = /^[A-Z0-9!#$%&'*+.^_`|~-]+$/i.test(clean(rec.method)) ? clean(rec.method) : "GET";
       const safeUrl = redactUrl(rec.url);
       const safeBody = clean(rec.requestBodyBase64);
+      let bodyHasSecret = false;
+      if (safeBody) {
+        try {
+          const decoded = atob(safeBody);
+          if (secretValue.test(decoded) || bodySecretKey.test(decoded)) bodyHasSecret = true;
+        } catch {}
+      }
       const args = ["curl -q --globoff --proto '=http,https'", `--request ${quote(method)}`];
       for (const [name, value] of Object.entries(rec.headers || {})) {
         if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || framing.test(name) || /[\r\n\0]/.test(value)) continue;
-        const isSecret = secretHeader.test(name) || secretValue.test(String(value));
-        const header = isSecret ? `${name}: <REDACTED>` : value ? `${name}: ${value}` : `${name};`;
+        const valStr = /^referer$/i.test(name) ? redactUrl(value) : String(value);
+        const isSecret = secretHeader.test(name) || secretValue.test(valStr);
+        const header = isSecret ? `${name}: <REDACTED>` : valStr ? `${name}: ${valStr}` : `${name};`;
         args.push(`--header ${quote(header)}`);
       }
-      if (safeBody) args.push("--data-binary @-");
+      if (safeBody && !bodyHasSecret) args.push("--data-binary @-");
       args.push(`--url ${quote(safeUrl)}`);
       const command = args.join(" ");
+      if (safeBody && bodyHasSecret) {
+        return `# POSIX sh (bash/zsh) — request body omitted because it contains credentials\n${command}`;
+      }
       if (safeBody) {
-        return `printf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
+        return `# POSIX sh (bash/zsh)\nprintf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
       }
       return rec.requestBytes > 0 ? `# Request body unavailable in the capture\n${command}` : command;
     }
@@ -1344,7 +1416,7 @@
             <span class="tag ${levelTag(ns.gradeLevel)}">${esc(ns.gradeLabel || latest.summary.telemetryStatus)}</span>
           </div>
         </div>`;
-      }).join("") : `<div class="list-row"><div class="row-desc">No apps checked yet. Drop an <code>.exe</code> onto this window or click <strong>+ Check app</strong>.</div></div>`;
+      }).join("") : `<div class="list-row"><div class="row-desc">No apps checked yet. Drop an app or binary onto this window or click <strong>+ Check app</strong>.</div></div>`;
 
       const plainDiffs = state.diffs.length ? state.diffs.map((d) => `
         <div class="list-row clickable" tabindex="0" role="link" data-open-diff="${diffDataAttr(d)}">
@@ -1377,7 +1449,7 @@
         <div class="page-header">
           <div>
             <h1>All Apps</h1>
-            <p class="sub view-normal">Click any app to see what it contacts and sends. Drop an <code>.exe</code> anywhere to check it.</p>
+            <p class="sub view-normal">Click any app to see what it contacts and sends. Drop an app or binary anywhere to check it.</p>
             <p class="sub view-tech">Clean-room HTTPS MITM index across ${groups.length} app(s) and ${state.reports.length} snapshot(s).</p>
           </div>
           <div class="actions">
@@ -1581,7 +1653,7 @@
             <button type="button" class="btn-secondary" id="btn-delete">Delete</button>
             <div class="actions" id="delete-confirmation" role="group" aria-label="Delete this snapshot?" hidden>
               <span class="sub">Delete?</span>
-              <button type="button" class="btn-secondary" id="btn-delete-confirm" aria-label="Confirm snapshot deletion">Confirm</button>
+              <button type="button" class="btn-danger" id="btn-delete-confirm" aria-label="Confirm snapshot deletion">Confirm delete</button>
               <button type="button" class="btn-secondary" id="btn-delete-cancel">Cancel</button>
             </div>
           </div>
@@ -1764,7 +1836,7 @@
         </div>
 
         <div class="callout">
-          <div class="drop-zone">Drop an <code>.exe</code> anywhere on this window${state.nativePicker ? ", or click Browse to pick one." : "."}</div>
+          <div class="drop-zone">Drop an app or binary anywhere on this window${state.nativePicker ? ", or click Browse to pick one." : "."}</div>
           <form id="audit-form">
             <div class="form-grid">
               <label class="field">Executable or Command
@@ -2087,10 +2159,43 @@
       }
     }
 
+    let shortcutsOpen = false;
+    function closeShortcutsModal() {
+      if (!shortcutsOpen) return;
+      shortcutsOpen = false;
+      document.getElementById("modal-host").innerHTML = "";
+      if (!state.drawerOpen) setModalBackdropInert(false);
+    }
+    function openShortcutsModal() {
+      shortcutsOpen = true;
+      setModalBackdropInert(true);
+      const host = document.getElementById("modal-host");
+      host.innerHTML = `<div class="modal-bg" id="shortcuts-bg">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong id="shortcuts-title" style="font-size:14px;">Keyboard Shortcuts</strong>
+            <button type="button" class="btn-secondary" id="btn-close-shortcuts">Close</button>
+          </div>
+          <div class="shortcut-row"><span>Switch Plain / Technical view</span><kbd>T</kbd></div>
+          <div class="shortcut-row"><span>Check an app</span><kbd>N</kbd></div>
+          <div class="shortcut-row"><span>Focus search</span><kbd>/</kbd></div>
+          <div class="shortcut-row"><span>Keyboard shortcuts</span><kbd>?</kbd></div>
+          <div class="shortcut-row"><span>Close panel or go back</span><kbd>Esc</kbd></div>
+        </div>
+      </div>`;
+      const bg = document.getElementById("shortcuts-bg");
+      if (bg) bg.onclick = (e) => { if (e.target === bg) closeShortcutsModal(); };
+      const closeBtn = document.getElementById("btn-close-shortcuts");
+      if (closeBtn) {
+        closeBtn.onclick = closeShortcutsModal;
+        closeBtn.focus();
+      }
+    }
+
     bindActivate(document.getElementById("nav-home"), () => go("#/overview"));
     document.getElementById("sb-new-check").onclick = () => go("#/audit");
     document.getElementById("btn-shortcuts").onclick = () => {
-      showToast("T: Plain / Technical · N: Check app · /: Search · Esc: Back");
+      if (shortcutsOpen) closeShortcutsModal(); else openShortcutsModal();
     };
 
     function toggleView(mode) {
@@ -2123,15 +2228,19 @@
         return;
       }
       if (e.key === "Escape") {
-        if (state.drawerOpen) closeDrawer();
+        if (shortcutsOpen) closeShortcutsModal();
+        else if (state.drawerOpen) closeDrawer();
         else if (document.getElementById("delete-confirmation")?.hidden === false) {
           document.getElementById("btn-delete-cancel").click();
         }
         else if (parseHash().page !== "overview") go("#/overview");
         return;
       }
-      if (state.drawerOpen) return;
-      if (e.key === "t" || e.key === "T") {
+      if (state.drawerOpen || shortcutsOpen) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        openShortcutsModal();
+      } else if (e.key === "t" || e.key === "T") {
         toggleView(document.documentElement.dataset.view === "normal" ? "tech" : "normal");
       } else if (e.key === "n" || e.key === "N") {
         go("#/audit");

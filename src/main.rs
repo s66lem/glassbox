@@ -6,7 +6,7 @@ use glassbox::diff::engine::diff_telemetry_reports;
 use glassbox::policy::{evaluate_policy, load_policy, PrivacyPolicy};
 use glassbox::sarif::write_sarif;
 use glassbox::site::{
-    build_static_site, load_deduplicated_reports, publish_diff, publish_report,
+    build_static_site, load_deduplicated_reports_lenient, publish_diff, publish_report,
 };
 use glassbox::types::{
     CaptureManifest, CaptureRecord, DiffVerdict, RunHealth, TargetKind, TargetProfile,
@@ -35,6 +35,9 @@ struct Cli {
 
 #[derive(Args)]
 struct ReportOptions {
+    /// Fail with non-zero exit code if privacy score is withheld or below this threshold (0..=100)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    min_score: Option<u8>,
     /// Enforce privacy guardrails from a JSON policy file
     #[arg(long, value_name = "FILE")]
     policy: Option<PathBuf>,
@@ -43,19 +46,46 @@ struct ReportOptions {
     sarif: Option<PathBuf>,
 }
 
+fn same_target_path(a: &Path, b: &Path) -> bool {
+    let normalize = |p: &Path| -> PathBuf {
+        if let Ok(canon) = fs::canonicalize(p) {
+            return canon;
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                return canon_parent.join(name);
+            }
+        }
+        abs
+    };
+    let na = normalize(a);
+    let nb = normalize(b);
+    if cfg!(windows) {
+        na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
+    } else {
+        na == nb
+    }
+}
+
 impl ReportOptions {
     fn load_policy(&self) -> Result<Option<PrivacyPolicy>> {
         self.policy.as_deref().map(load_policy).transpose()
     }
 
-    fn export_and_enforce(
+    fn evaluate(
         &self,
         report: &TelemetryReport,
         policy: Option<&PrivacyPolicy>,
-        min_score: Option<u8>,
-    ) -> Result<()> {
+    ) -> Option<glassbox::policy::PolicyEvaluation> {
         let mut evaluation = policy.map(|p| evaluate_policy(report, p));
-        if let Some(threshold) = min_score {
+        if let Some(threshold) = self.min_score {
             if let Err(err) = enforce_min_score(report, threshold) {
                 let eval = evaluation.get_or_insert_with(|| glassbox::policy::PolicyEvaluation {
                     passed: true,
@@ -76,10 +106,31 @@ impl ReportOptions {
                 }
             }
         }
+        evaluation
+    }
+
+    fn write_sarif_if_requested(
+        &self,
+        report: &TelemetryReport,
+        evaluation: Option<&glassbox::policy::PolicyEvaluation>,
+        saved_report_path: Option<&Path>,
+    ) -> Result<()> {
         if let Some(path) = &self.sarif {
-            write_sarif(path, report, evaluation.as_ref())?;
+            if let Some(report_path) = saved_report_path {
+                if same_target_path(path, report_path) {
+                    bail!(
+                        "Refusing to overwrite saved report JSON with --sarif at {}",
+                        path.display()
+                    );
+                }
+            }
+            write_sarif(path, report, evaluation)?;
             println!("[sarif] Wrote {}", display_out_path(path));
         }
+        Ok(())
+    }
+
+    fn enforce(evaluation: Option<&glassbox::policy::PolicyEvaluation>) -> Result<()> {
         if let Some(evaluation) = evaluation.filter(|evaluation| !evaluation.passed) {
             for violation in &evaluation.violations {
                 eprintln!("[policy] {}: {}", violation.rule_id, violation.message);
@@ -95,7 +146,7 @@ impl ReportOptions {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch the interactive Glassbox local GUI (Normal + Technical views, 1-click audits, live diffs)
+    /// Launch the interactive Glassbox local GUI (Plain + Technical views, 1-click audits, live diffs)
     Ui {
         /// Local port to bind on 127.0.0.1 (0 picks an open port automatically)
         #[arg(long, default_value_t = 4173)]
@@ -118,9 +169,6 @@ enum Commands {
         /// Hold a GUI/Electron app open for this many milliseconds, then terminate cleanly
         #[arg(long)]
         hold_ms: Option<u64>,
-        /// Fail with non-zero exit code if privacy score is withheld or below this threshold (0..=100)
-        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
-        min_score: Option<u8>,
         #[command(flatten)]
         report_options: ReportOptions,
         /// Command and arguments to run inside the clean-room sandbox (pass after `--`)
@@ -141,10 +189,11 @@ enum Commands {
         #[command(flatten)]
         report_options: ReportOptions,
     },
-    /// Compute a v1 -> v2 privacy diff (JSON + Markdown report card)
+    /// Compute a privacy diff: `<from.json> <to.json>` or `<app-slug> <from-ver> <to-ver>`
     Diff {
-        from_report: PathBuf,
-        to_report: PathBuf,
+        /// Two report JSON paths (`from.json to.json`) or `<app-slug> <from-version> <to-version>`
+        #[arg(required = true, num_args = 2..=3, value_name = "TARGET")]
+        targets: Vec<String>,
         /// Exit non-zero if the diff finds a privacy regression
         #[arg(long)]
         fail_on_regression: bool,
@@ -181,6 +230,16 @@ fn display_out_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+fn format_version_label(version: &str) -> String {
+    if version.eq_ignore_ascii_case("local") {
+        "(local)".to_string()
+    } else if version.starts_with('v') || version.starts_with('V') {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    }
+}
+
 fn format_score_compact(report: &TelemetryReport) -> String {
     let ns = &report.normal_summary;
     match ns.privacy_score {
@@ -197,9 +256,9 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
     let ns = &report.normal_summary;
 
     println!(
-        "[decode] {} v{} [health={}]: {} reqs, {} domains ({} telemetry), {} fields -> {}",
+        "[decode] {} {} [health={}]: {} reqs, {} domains ({} telemetry), {} fields -> {}",
         report.app_name,
-        report.version,
+        format_version_label(&report.version),
         report.health.as_str(),
         report.summary.total_requests,
         report.summary.unique_domains,
@@ -274,7 +333,11 @@ struct ListRow<'a> {
 }
 
 fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
-    let reports = load_deduplicated_reports(&root.join("data").join("reports"))?;
+    let (reports, warnings) =
+        load_deduplicated_reports_lenient(&root.join("data").join("reports"));
+    for warn in warnings {
+        eprintln!("[warn] {warn}");
+    }
     if as_json {
         let rows: Vec<ListRow<'_>> = reports
             .iter()
@@ -306,17 +369,22 @@ fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
 
     let app_w = reports
         .iter()
-        .map(|r| r.app_name.len())
+        .map(|r| r.app_name.chars().count())
         .max()
         .unwrap_or(3)
         .max(3);
     let ver_w = reports
         .iter()
-        .map(|r| r.version.len())
+        .map(|r| r.version.chars().count())
         .max()
         .unwrap_or(7)
         .max(7);
-    let score_w = 13usize;
+    let score_w = reports
+        .iter()
+        .map(|r| format_score_compact(r).chars().count())
+        .max()
+        .unwrap_or(13)
+        .max(13);
     let health_w = 8usize;
 
     println!(
@@ -355,10 +423,66 @@ fn cmd_build_site(root: &Path) -> Result<()> {
         &root.join("assets").join("icon.svg"),
     )?;
     println!(
-        "[site] Wrote {pages} static HTML page(s) (Normal + Technical views) -> {}",
+        "[site] Wrote {pages} static HTML page(s) (Plain + Technical views) -> {}",
         display_out_path(&index_path)
     );
     Ok(())
+}
+
+fn resolve_diff_targets(root: &Path, targets: &[String]) -> Result<(TelemetryReport, TelemetryReport)> {
+    match targets {
+        [from_path, to_path] => {
+            let from: TelemetryReport = serde_json::from_reader(BufReader::new(
+                File::open(from_path)
+                    .with_context(|| format!("Failed to open report {from_path}"))?,
+            ))
+            .with_context(|| format!("Failed to parse report JSON {from_path}"))?;
+            let to: TelemetryReport = serde_json::from_reader(BufReader::new(
+                File::open(to_path)
+                    .with_context(|| format!("Failed to open report {to_path}"))?,
+            ))
+            .with_context(|| format!("Failed to parse report JSON {to_path}"))?;
+            Ok((from, to))
+        }
+        [slug, from_ver, to_ver] => {
+            let reports_dir = root.join("data").join("reports");
+            let (reports, warnings) = load_deduplicated_reports_lenient(&reports_dir);
+            for warn in warnings {
+                eprintln!("[warn] {warn}");
+            }
+            let matching_app: Vec<&TelemetryReport> = reports
+                .iter()
+                .filter(|r| {
+                    r.app_slug.eq_ignore_ascii_case(slug) || r.app_name.eq_ignore_ascii_case(slug)
+                })
+                .collect();
+            if matching_app.is_empty() {
+                bail!(
+                    "No saved reports found for app '{slug}' in {}. Run `glassbox list` to see available snapshots.",
+                    reports_dir.display()
+                );
+            }
+            let find_version = |ver: &str| -> Result<TelemetryReport> {
+                let stripped = ver.strip_prefix('v').or_else(|| ver.strip_prefix('V'));
+                if let Some(rep) = matching_app
+                    .iter()
+                    .find(|r| r.version == ver)
+                    .or_else(|| {
+                        stripped.and_then(|s| matching_app.iter().find(|r| r.version == s))
+                    })
+                {
+                    return Ok((*rep).clone());
+                }
+                let available: Vec<&str> = matching_app.iter().map(|r| r.version.as_str()).collect();
+                bail!(
+                    "Version '{ver}' not found for '{slug}'. Available versions: {}",
+                    available.join(", ")
+                );
+            };
+            Ok((find_version(from_ver)?, find_version(to_ver)?))
+        }
+        _ => bail!("Expected either `<from.json> <to.json>` or `<app-slug> <from-version> <to-version>`"),
+    }
 }
 
 #[tokio::main]
@@ -381,7 +505,6 @@ async fn main() -> Result<()> {
             ver,
             electron,
             hold_ms,
-            min_score,
             report_options,
             cmd,
         } => {
@@ -436,12 +559,26 @@ async fn main() -> Result<()> {
             };
 
             let captures_dir = root.join("data").join("captures");
-            println!("\n=== Auditing {} v{} ===", profile.name, profile.versions[0].version);
+            println!(
+                "\n=== Auditing {} {} ===",
+                profile.name,
+                format_version_label(&profile.versions[0].version)
+            );
             let cap = run_clean_room_capture(&profile, &profile.versions[0], &captures_dir).await?;
             let report = build_telemetry_report(&cap.manifest, &cap.records);
-            save_report(&root, &report)?;
-            cmd_build_site(&root)?;
-            report_options.export_and_enforce(&report, policy.as_ref(), min_score)?;
+            let saved_report_path = save_report(&root, &report)?;
+            let evaluation = report_options.evaluate(&report, policy.as_ref());
+            report_options.write_sarif_if_requested(
+                &report,
+                evaluation.as_ref(),
+                Some(&saved_report_path),
+            )?;
+            let site_result = cmd_build_site(&root);
+            if let Err(ref err) = site_result {
+                eprintln!("[site] warning: failed to rebuild static site: {err:#}");
+            }
+            ReportOptions::enforce(evaluation.as_ref())?;
+            site_result?;
         }
         Commands::List { json } => {
             cmd_list(&root, json)?;
@@ -455,7 +592,11 @@ async fn main() -> Result<()> {
             let mut reports = Vec::with_capacity(spec.versions.len());
 
             for version_spec in &spec.versions {
-                println!("\n=== Capturing {} v{} ===", spec.name, version_spec.version);
+                println!(
+                    "\n=== Capturing {} {} ===",
+                    spec.name,
+                    format_version_label(&version_spec.version)
+                );
                 let cap = run_clean_room_capture(&spec, version_spec, &captures_dir).await?;
                 println!(
                     "[capture] Saved {} request(s) -> {}",
@@ -490,19 +631,21 @@ async fn main() -> Result<()> {
                 .join(safe_records_file);
             let records = read_records_jsonl_streaming(&records_path)?;
             let report = build_telemetry_report(&mf, &records);
-            save_report(&root, &report)?;
-            report_options.export_and_enforce(&report, policy.as_ref(), None)?;
+            let saved_report_path = save_report(&root, &report)?;
+            let evaluation = report_options.evaluate(&report, policy.as_ref());
+            report_options.write_sarif_if_requested(
+                &report,
+                evaluation.as_ref(),
+                Some(&saved_report_path),
+            )?;
+            ReportOptions::enforce(evaluation.as_ref())?;
         }
         Commands::Diff {
-            from_report,
-            to_report,
+            targets,
             fail_on_regression,
             fail_on_inconclusive,
         } => {
-            let from: TelemetryReport =
-                serde_json::from_reader(BufReader::new(File::open(&from_report)?))?;
-            let to: TelemetryReport =
-                serde_json::from_reader(BufReader::new(File::open(&to_report)?))?;
+            let (from, to) = resolve_diff_targets(&root, &targets)?;
             match save_diff(&root, &from, &to)? {
                 DiffVerdict::PrivacyRegression if fail_on_regression => {
                     bail!("Diff gate failed (--fail-on-regression): privacy regression detected");

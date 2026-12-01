@@ -170,6 +170,11 @@ async fn delete_requires_mutation_auth_and_updates_state_and_site() {
     let after = fs::read_to_string(site.join("index.html")).unwrap();
     assert!(after.contains("Keep me"));
     assert!(!after.contains("Delete me"));
+    let gens: Vec<_> = fs::read_dir(site.join("gens"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(gens.len(), 1, "superseded generations should be purged on delete");
     assert!(verify_published_site(&site));
     server.stop().await;
 }

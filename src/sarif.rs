@@ -4,6 +4,7 @@ use crate::policy::PolicyEvaluation;
 use crate::types::{FieldRiskCategory, RunHealth, TelemetryReport};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fs, path::Path};
 
@@ -73,15 +74,42 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
         properties["score"] = json!(summary.privacy_score);
         properties["grade"] = json!(summary.privacy_grade);
         properties["scoreProvisional"] = json!(summary.score_provisional);
+        let mut hasher = Sha256::new();
+        hasher.update(report.app_slug.as_bytes());
+        hasher.update(b"|");
+        hasher.update(id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(host.unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(
+            properties
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        hasher.update(b"|");
+        hasher.update(
+            properties
+                .get("policyRuleId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        let fp = format!("{:x}", hasher.finalize());
         json!({
             "ruleId": id,
             "level": level,
             "message": {"text": message},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": artifact_uri}
+                    "artifactLocation": {"uri": artifact_uri},
+                    "region": {"startLine": 1}
                 }
             }],
+            "partialFingerprints": {
+                "glassbox/v1": fp
+            },
             "properties": properties
         })
     };
@@ -125,7 +153,8 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
     let blocked_hosts: BTreeSet<_> = report
         .tls_blocked_hosts
         .iter()
-        .map(|host| host.to_ascii_lowercase())
+        .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
         .collect();
     for host in &blocked_hosts {
         results.push(finding(

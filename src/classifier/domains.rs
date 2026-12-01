@@ -33,7 +33,7 @@ fn compiled_rules() -> &'static CompiledDomainRules {
             (r"(?i)(^|\.)mixpanel\.com$", "Mixpanel", DomainCategory::Analytics, "User & event analytics", true),
             (r"(?i)(^|\.)google-analytics\.com$", "Google", DomainCategory::Analytics, "Google Analytics measurement beacon", true),
             (r"(?i)(^|\.)sentry\.io$", "Sentry", DomainCategory::CrashReporting, "Crash reporting, stack traces, and performance traces", true),
-            (r"(?i)(^|\.)datadoghq\.(com|eu)$", "Datadog", DomainCategory::Telemetry, "Application telemetry, logs, and RUM metrics", true),
+            (r"(?i)(^|[.-])datadoghq\.(com|eu)$", "Datadog", DomainCategory::Telemetry, "Application telemetry, logs, and RUM metrics", true),
             (r"(?i)(^|\.)bugsnag\.com$", "Bugsnag", DomainCategory::CrashReporting, "Error & crash reporting", true),
             (r"(?i)(^|\.)statsigapi\.net$|(^|\.)statsig\.com$", "Statsig", DomainCategory::FeatureFlags, "Feature flags, A/B experiments, and event logging", true),
             (r"(?i)(^|\.)launchdarkly\.com$", "LaunchDarkly", DomainCategory::FeatureFlags, "Feature flags and experiment telemetry", true),

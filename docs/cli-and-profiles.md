@@ -23,8 +23,8 @@ All subcommands accept `--data-dir <DIR>` (or `GLASSBOX_HOME`) to override the w
 | `glassbox audit [--name NAME] [--ver LABEL] [--electron] [--hold-ms MS] [--min-score 0..100] [--policy FILE] [--sarif OUT] -- <CMD> [ARGS...]` | Captures a local command, decodes it into `data/reports/`, and rebuilds `site/`. Defaults `--name` to the executable file stem, `--ver` to `local`, and timeout to `30s` when `--hold-ms` is omitted. `--hold-ms` is capped at `300000` ms (5 min); at expiry, the contained process tree is forcibly terminated. Writes `--sarif` (including policy/score violations) before exiting non-zero on `--policy` or `--min-score` failure. |
 | `glassbox list [--json]` | Prints all deduplicated reports and privacy scores in `data/reports/` as a formatted table (or machine-readable JSON with `--json`). |
 | `glassbox run-profile <PROFILE.json>` | Captures each version in the profile, decodes reports, diffs adjacent pairs, and rebuilds `site/`. |
-| `glassbox decode [--policy FILE] [--sarif OUT] <MANIFEST.json>` | Decodes a manifest at any path by taking the basename of its `recordsFile` and resolving it beside the manifest, with optional policy evaluation and SARIF 2.1.0 export. |
-| `glassbox diff [--fail-on-regression] [--fail-on-inconclusive] <FROM.json> <TO.json>` | Computes JSON and Markdown diffs in `data/diffs/` from two `TelemetryReport` files. Optionally exits non-zero (after saving) when the verdict is `regression` or `inconclusive`. |
+| `glassbox decode [--min-score 0..100] [--policy FILE] [--sarif OUT] <MANIFEST.json>` | Decodes a manifest at any path by taking the basename of its `recordsFile` and resolving it beside the manifest, with optional score/policy gates and SARIF 2.1.0 export. |
+| `glassbox diff [--fail-on-regression] [--fail-on-inconclusive] <FROM.json> <TO.json> \| <APP-SLUG> <FROM-VER> <TO-VER>` | Computes JSON and Markdown diffs in `data/diffs/` from two report JSON paths or a saved app slug and version pair. Optionally exits non-zero (after saving) when the verdict is `regression` or `inconclusive`. |
 | `glassbox build-site` | Rebuilds `site/` from `data/reports/` and `data/diffs/`. |
 
 ### Privacy Policy Files (`--policy`) & SARIF 2.1.0 (`--sarif`)
@@ -35,6 +35,8 @@ Policy files deserialize strictly (`deny_unknown_fields`) into `PrivacyPolicy` i
 {
   "minScore": 80,
   "requireHealthy": true,
+  "denyTlsBlocked": true,
+  "denyProvisional": false,
   "denyTelemetryDomains": true,
   "denyCategories": ["user_identity", "device_fingerprint"],
   "denyDomains": ["*.sentry.io"],
@@ -44,18 +46,18 @@ Policy files deserialize strictly (`deny_unknown_fields`) into `PrivacyPolicy` i
 }
 ```
 
-`--sarif <OUT>` writes SARIF 2.1.0 ([src/sarif.rs](../src/sarif.rs)) with deterministic rule IDs (`GB001`–`GB006`, `GB010` for policy violations) and `locations[].physicalLocation.artifactLocation.uri` compatible with GitHub Code Scanning (`github/codeql-action/upload-sarif`).
+`--sarif <OUT>` writes SARIF 2.1.0 ([src/sarif.rs](../src/sarif.rs)) with deterministic rule IDs (`GB001`–`GB006`, `GB010` for policy violations), `region.startLine`, and `partialFingerprints` compatible with GitHub Code Scanning (`github/codeql-action/upload-sarif`).
 
 ### Example Terminal Output
 
 Excerpt from `glassbox audit -- node -v` (starting from the bundled 6 reports and 3 diffs; `--ver` defaults to `"local"`):
 
 ```text
-=== Auditing node vlocal ===
-[decode] node vlocal [health=ok]: 0 reqs, 0 domains (0 telemetry), 0 fields -> data/reports/node/local.json
+=== Auditing node (local) ===
+[decode] node (local) [health=ok]: 0 reqs, 0 domains (0 telemetry), 0 fields -> data/reports/node/local.json
   Privacy Score: 100/100 (A) — No outbound network activity detected
   Plain English [Quiet]: node did not contact any external servers during clean-room testing.
-[site] Wrote 11 static HTML page(s) (Normal + Technical views) -> site/index.html
+[site] Wrote 11 static HTML page(s) (Plain + Technical views) -> site/index.html
 ```
 
 ## Declarative Profiles

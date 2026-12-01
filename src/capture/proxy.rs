@@ -740,11 +740,11 @@ fn parse_authority(authority: &str, default_port: u16) -> (String, u16) {
     if let Some((h, p)) = authority.rsplit_once(':') {
         if !h.contains(':') {
             if let Ok(port) = p.parse::<u16>() {
-                return (h.to_ascii_lowercase(), port);
+                return (h.trim_end_matches('.').to_ascii_lowercase(), port);
             }
         }
     }
-    (authority.to_ascii_lowercase(), default_port)
+    (authority.trim_end_matches('.').to_ascii_lowercase(), default_port)
 }
 
 fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -774,8 +774,11 @@ fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     connection_options(headers).any(|option| option.eq_ignore_ascii_case(b"upgrade"))
         && headers
-            .get(header::UPGRADE)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+            .get_all(header::UPGRADE)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+            .map(<[u8]>::trim_ascii)
+            .any(|token| token.eq_ignore_ascii_case(b"websocket"))
 }
 
 fn strip_hop_headers(headers: &mut HeaderMap) {
@@ -1231,19 +1234,21 @@ async fn read_bounded_request_body(
                 let needed_kib = total.div_ceil(1024).clamp(1, MAX_SHARED_BODY_KIB) as u32;
                 if needed_kib > reserved_kib {
                     let extra = needed_kib - reserved_kib;
+                    // Acquire growth permits non-blockingly so concurrent unknown-length uploads
+                    // holding partial reservations can never deadlock each other.
                     let extra_permit = Arc::clone(body_budget_kib)
-                        .acquire_many_owned(extra)
-                        .await
-                        .map_err(|_| "Proxy request body memory budget closed".to_string())?;
+                        .try_acquire_many_owned(extra)
+                        .map_err(|_| "Proxy request body memory budget exhausted".to_string())?;
                     permit.merge(extra_permit);
                     reserved_kib = needed_kib;
                 }
                 if total > forward_vec.capacity() {
+                    let held_cap = (reserved_kib as usize).saturating_mul(1024).min(cap_limit);
                     let target = forward_vec
                         .capacity()
                         .max(8192)
                         .saturating_mul(2)
-                        .min(cap_limit)
+                        .min(held_cap)
                         .max(total);
                     forward_vec.reserve_exact(target - forward_vec.len());
                 }
@@ -1475,17 +1480,22 @@ async fn forward_and_capture(
             *response.headers_mut() = resp_headers;
 
             if status == StatusCode::SWITCHING_PROTOCOLS {
-                if let Some(rec) = guard.record_mut() {
-                    rec.response_body_bytes = Some(0);
-                }
-                guard.finish_now();
                 if let Some(downstream) = downstream_upgrade.filter(|_| websocket_accepted) {
+                    if let Some(rec) = guard.record_mut() {
+                        rec.response_body_bytes = Some(0);
+                    }
+                    guard.finish_now();
                     state.spawn_worker(relay_upgrade(downstream, upgrade::on(&mut resp)));
                     let headers = response.headers_mut();
                     headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
                     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
                     return response;
                 }
+                if let Some(rec) = guard.record_mut() {
+                    rec.response_body_bytes = Some(0);
+                    rec.error = Some("Unexpected 101 Switching Protocols from upstream".to_string());
+                }
+                guard.finish_now();
                 return plain_response(StatusCode::BAD_GATEWAY, "Unexpected upstream upgrade");
             }
 

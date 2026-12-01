@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.svg" width="76" height="76" alt="Glassbox logo">
   <h1>Glassbox</h1>
-  <p>Clean-room HTTP/HTTPS telemetry auditor, 0–100 privacy scorer, and version diff index for CLI tools and Electron/desktop apps.</p>
+  <p>Inspect what CLI tools and desktop apps phone home before you install or upgrade them. Clean-room HTTP/HTTPS telemetry auditor, 0–100 privacy scorer, and version diff index.</p>
   <p>
     <a href="https://github.com/s66lem/glassbox/releases/latest"><img src="https://img.shields.io/github/v/release/s66lem/glassbox?style=flat-square&color=38bdf8" alt="Latest release"></a>
     <a href="https://github.com/s66lem/glassbox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/s66lem/glassbox/ci.yml?branch=master&style=flat-square&label=CI" alt="CI status"></a>
@@ -103,8 +103,8 @@ glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
 # Capture, decode, diff, and rebuild site/ for a multi-version profile
 glassbox run-profile profiles/prisma-cli.json
 
-# Fail CI if a new version introduces a privacy regression
-glassbox diff --fail-on-regression data/reports/prisma-cli/4.16.2.json data/reports/prisma-cli/6.6.0.json
+# Fail CI if a new version introduces a privacy regression (by app slug + versions, or two JSON paths)
+glassbox diff --fail-on-regression prisma-cli 4.16.2 6.6.0
 ```
 
 **Browse the live demo without installing:**

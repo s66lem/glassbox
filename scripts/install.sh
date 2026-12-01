@@ -3,7 +3,7 @@
 #
 # Usage:
 #   Local repo install:  ./scripts/install.sh --local [--rebuild]
-#   GitHub Release:      ./scripts/install.sh --repo owner/glassbox [--version v0.1.0]
+#   GitHub Release:      ./scripts/install.sh --repo owner/glassbox [--version v0.2.1]
 set -eu
 
 LOCAL=0
@@ -22,14 +22,21 @@ case "$(uname -s)" in
 esac
 DATA_DIR="${GLASSBOX_HOME:-$DEFAULT_DATA_DIR}"
 
+require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "Missing value for $1" >&2
+    exit 1
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --local) LOCAL=1; shift ;;
     --rebuild) REBUILD=1; shift ;;
-    --repo) REPO="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --repo) require_arg "$1" "$#"; REPO="$2"; shift 2 ;;
+    --version) require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
+    --install-dir) require_arg "$1" "$#"; INSTALL_DIR="$2"; shift 2 ;;
+    --data-dir) require_arg "$1" "$#"; DATA_DIR="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -88,6 +95,14 @@ else
     echo "Pass --repo owner/glassbox (or set GLASSBOX_REPO), or use --local inside a cloned repo." >&2
     exit 1
   fi
+  if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+    echo "Invalid --repo '$REPO' (expected owner/repo)." >&2
+    exit 1
+  fi
+  if ! printf '%s' "$VERSION" | grep -Eq '^(latest|[A-Za-z0-9._+-]+)$'; then
+    echo "Invalid --version '$VERSION'." >&2
+    exit 1
+  fi
 
   OS="$(uname -s)"
   ARCH="$(uname -m)"
@@ -101,21 +116,27 @@ else
       ;;
   esac
 
-  ASSET="glassbox-${TARGET}.tar.gz"
+  RESOLVED_VERSION="$VERSION"
   if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/$REPO/releases/latest/download"
-  else
-    BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
+    FINAL_URL="$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
+    RESOLVED_VERSION="${FINAL_URL##*/}"
+    if [ -z "$RESOLVED_VERSION" ] || [ "$RESOLVED_VERSION" = "latest" ]; then
+      echo "Failed to resolve latest release tag for $REPO" >&2
+      exit 1
+    fi
   fi
+
+  ASSET="glassbox-${TARGET}.tar.gz"
+  BASE_URL="https://github.com/$REPO/releases/download/$RESOLVED_VERSION"
 
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-  echo "[glassbox] Downloading $ASSET ($VERSION) from $REPO..."
-  curl -fsSL "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET"
-  curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+  echo "[glassbox] Downloading $ASSET ($RESOLVED_VERSION) from $REPO..."
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET"
+  curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
 
-  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) {print $1; exit}' "$TMP_DIR/SHA256SUMS.txt")"
+  EXPECTED="$(awk -v f="$ASSET" '{sub(/\r$/, "")} $2 == f || $2 == ("*" f) {print $1; exit}' "$TMP_DIR/SHA256SUMS.txt")"
   if [ -z "$EXPECTED" ]; then
     echo "SHA256SUMS.txt does not contain an entry for $ASSET" >&2
     exit 1
@@ -143,6 +164,7 @@ if [ -x "$INSTALL_DIR/glassbox-gui" ]; then
   echo "  GUI:       $INSTALL_DIR/glassbox-gui"
 fi
 echo "  Data dir:  $DATA_DIR"
+echo "  Run:       glassbox-gui   (or: glassbox audit -- node -v)"
 
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;

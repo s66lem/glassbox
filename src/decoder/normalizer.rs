@@ -114,54 +114,102 @@ const TOKEN_PREFIXES: &[&str] = &[
 pub(crate) fn is_credential_path(path: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|x[-_]?sentry[-_]?auth|x[-_]?(api[-_]?key|auth[-_]?token|access[-_]?token)|(?:client|api|webhook|app|signing|sentry|private)[-_]?(?:secret|key)|(?:access|refresh|auth|id|session|private|bearer|api|oauth)[-_]?token|api[-_]?key|secret|(?:user[-_]?)?password|bearer)(\[\])*(\.|$)").unwrap()
+        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|x[-_]?sentry[-_]?auth|x[-_]?[a-z0-9_-]*[-_]?(?:api[-_]?key|auth[-_]?token|access[-_]?token|token)|(?:client|api|webhook|app|signing|sentry|private)[-_]?(?:secret|key)|(?:access|refresh|auth|id|session|private|bearer|api|oauth|csrf)[-_]?token|api[-_]?key|secret|(?:user[-_]?)?pass(?:word|wd)|bearer|token|jwt|dsn)(\[\])*(\.|$)").unwrap()
     })
     .is_match(path)
 }
 
 pub(crate) fn is_redacted_sample(sample: &str) -> bool {
     matches!(sample, REDACTED | "Bearer <redacted>" | "Basic <redacted>")
-        || sample.contains("=<redacted>")
+        || sample.contains("<redacted>")
         || sample
             .strip_suffix(REDACTED_SUFFIX)
             .is_some_and(|prefix| prefix == "eyJ" || TOKEN_PREFIXES.contains(&prefix))
 }
 
 fn looks_like_basic_b64(token: &str) -> bool {
-    if token.len() < 12 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')) {
+    if token.len() < 8
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
         return false;
     }
-    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
-    let has_digit_or_sym = token
-        .bytes()
-        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
-    token.len() >= 16 || (has_upper && has_lower) || has_digit_or_sym
+    // Real HTTP Basic auth decodes to `user:pass` (contains `:`), or carries digits/base64 symbols.
+    use base64::Engine as _;
+    let padded = match token.len() % 4 {
+        2 => format!("{token}=="),
+        3 => format!("{token}="),
+        _ => token.to_string(),
+    };
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&padded) {
+        if decoded.contains(&b':') && decoded.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+            return true;
+        }
+    }
+    token.len() >= 12
+        && token
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
 }
 
-fn redact_url_query_secrets(raw: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|sentry[-_]?(?:key|secret))=)([^&\s#]{6,})").unwrap()
+fn looks_like_bearer_token(token: &str) -> bool {
+    if token.len() < 12 {
+        return false;
+    }
+    // Reject plain English words like "authentication" or "Configuration" after "Bearer ".
+    let has_digit_or_sym = token.bytes().any(|b| !b.is_ascii_alphabetic());
+    if has_digit_or_sym {
+        return true;
+    }
+    // All-alphabetic token must have non-TitleCase mixed casing (e.g. random base62/ID) and length >= 16.
+    let upper_count = token.bytes().filter(|b| b.is_ascii_uppercase()).count();
+    let lower_count = token.bytes().filter(|b| b.is_ascii_lowercase()).count();
+    token.len() >= 16 && upper_count >= 2 && lower_count >= 2
+}
+
+fn redact_url_secrets(raw: &str) -> Option<String> {
+    static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
+    let qre = QUERY_OR_FRAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&#](?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|sentry[-_]?(?:key|secret))=)([^&\s#]{4,})").unwrap()
     });
-    if !re.is_match(raw) {
+    static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    let ure = USERINFO_RE.get_or_init(|| {
+        Regex::new(r"(?i)(https?://)([^/\s@:]+(?::[^/\s@]+)?)(@)").unwrap()
+    });
+
+    let has_query = qre.is_match(raw);
+    let has_userinfo = ure.is_match(raw);
+    if !has_query && !has_userinfo {
         return None;
     }
-    let redacted = re.replace_all(raw, "${1}<redacted>");
-    Some(truncate_sample(&redacted))
+    let mut s = raw.to_string();
+    if has_userinfo {
+        s = ure.replace_all(&s, "${1}<redacted>${3}").into_owned();
+    }
+    if has_query {
+        s = qre.replace_all(&s, "${1}<redacted>").into_owned();
+    }
+    let mut out = truncate_sample(&s);
+    // Preserve `<redacted>` marker if truncation cut off the redacted tail of a long URL.
+    if !out.contains("<redacted>") {
+        let head: String = out.chars().take(106).collect();
+        out = format!("{head}...<redacted>");
+    }
+    Some(out)
 }
 
 fn credential_preview(raw: &str) -> Option<String> {
-    // 1. Auth scheme tokens (standalone or embedded mid-string), requiring realistic token length/charset
-    // so benign English strings like "Basic tier" or "Basic check failed" never false-positive.
+    // 1. Auth scheme tokens (standalone or embedded mid-string), requiring realistic token charset
+    // so benign English phrases like "Basic Authentication" or "Bearer authentication failed" don't trip.
     static AUTH_RE: OnceLock<Regex> = OnceLock::new();
     let auth_re = AUTH_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{12,})(?:$|\s|[,;)'\x22])").unwrap()
+        Regex::new(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})(?:$|\s|[,;)'\x22])").unwrap()
     });
     if let Some(caps) = auth_re.captures(raw) {
         let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if scheme.eq_ignore_ascii_case("bearer") {
+        if scheme.eq_ignore_ascii_case("bearer") && looks_like_bearer_token(token) {
             return Some("Bearer <redacted>".to_string());
         }
         if scheme.eq_ignore_ascii_case("basic") && looks_like_basic_b64(token) {
@@ -186,8 +234,8 @@ fn credential_preview(raw: &str) -> Option<String> {
         }
     }
 
-    // 3. Redact secret query parameters inside Referer / URL-valued strings.
-    redact_url_query_secrets(raw)
+    // 3. Redact userinfo, Sentry DSN keys, query secrets, and OAuth fragments inside URLs.
+    redact_url_secrets(raw)
 }
 
 fn sample_value(path: &str, raw: &str, value_type: &str) -> (String, f64) {
@@ -270,6 +318,23 @@ fn extract_otlp_value(
                 "boolean",
                 if *flag { "true" } else { "false" },
             );
+        }
+        ("bytesValue", Value::String(raw)) => push_scalar(out, path, source, "string", raw),
+        ("kvlistValue", kvlist) => {
+            let Some(values) = kvlist.get("values").and_then(Value::as_array) else {
+                return false;
+            };
+            for item in values.iter().take(100) {
+                if let (Some(k), Some(v)) = (
+                    item.get("key").and_then(Value::as_str).filter(|k| !k.is_empty()),
+                    item.get("value"),
+                ) {
+                    let child = format!("{path}.{}", normalize_segment(k));
+                    if !extract_otlp_value(v, source, &child, depth + 1, out) {
+                        extract_fields_from_value(v, source, &child, depth + 1, out);
+                    }
+                }
+            }
         }
         ("arrayValue", array) => {
             let Some(values) = array.get("values").and_then(Value::as_array) else {

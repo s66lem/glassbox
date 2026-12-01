@@ -4,7 +4,7 @@
 .DESCRIPTION
     Supports two modes:
       - Local repo install:  .\scripts\install.ps1 -Local
-      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.1.0]
+      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.2.1]
     Installs binaries to %LOCALAPPDATA%\Glassbox\bin, seeds starter profiles into
     %LOCALAPPDATA%\Glassbox\profiles (without overwriting existing files), adds the bin
     directory to the User PATH, and creates a Start Menu shortcut for Glassbox.
@@ -25,8 +25,34 @@ $ErrorActionPreference = "Stop"
 
 function Ensure-Dir([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Force -Path $Path | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($Path)
     }
+}
+
+function Resolve-LatestReleaseTag([string]$RepoSlug) {
+    $url = "https://github.com/$RepoSlug/releases/latest"
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = "HEAD"
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = "glassbox-installer"
+    $resp = $null
+    try {
+        $resp = $req.GetResponse()
+        $location = $resp.Headers["Location"]
+    } catch [System.Net.WebException] {
+        $resp = $_.Exception.Response
+        $location = if ($resp) { $resp.Headers["Location"] } else { $null }
+    } finally {
+        if ($resp) { $resp.Close() }
+    }
+    if ($location -and $location -match "/releases/tag/([^/?#]+)$") {
+        return $Matches[1]
+    }
+    $api = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "glassbox-installer" } -UseBasicParsing
+    if ($api -and $api.tag_name) {
+        return [string]$api.tag_name
+    }
+    throw "Failed to resolve latest release tag for $RepoSlug"
 }
 
 function Seed-Profiles([string]$SourceDir, [string]$TargetDataDir) {
@@ -105,13 +131,21 @@ if ($Local) {
     if (-not $Repo) {
         throw "Provide -Repo owner/glassbox (or set GLASSBOX_REPO), or pass -Local from a cloned repo."
     }
+    if ($Repo -notmatch "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$") {
+        throw "Invalid -Repo '$Repo' (expected owner/repo)."
+    }
+    if ($Version -notmatch "^(latest|[A-Za-z0-9._+-]+)$") {
+        throw "Invalid -Version '$Version'."
+    }
+
+    $resolvedVersion = if ($Version -eq "latest") {
+        Resolve-LatestReleaseTag $Repo
+    } else {
+        $Version
+    }
 
     $asset = "glassbox-x86_64-pc-windows-msvc.zip"
-    $baseUrl = if ($Version -eq "latest") {
-        "https://github.com/$Repo/releases/latest/download"
-    } else {
-        "https://github.com/$Repo/releases/download/$Version"
-    }
+    $baseUrl = "https://github.com/$Repo/releases/download/$resolvedVersion"
 
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("glassbox-install-" + [Guid]::NewGuid().ToString("N"))
     Ensure-Dir $tmp
@@ -119,15 +153,15 @@ if ($Local) {
         $zipPath = Join-Path $tmp $asset
         $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
 
-        Write-Host "[glassbox] Downloading $asset ($Version) from $Repo..."
+        Write-Host "[glassbox] Downloading $asset ($resolvedVersion) from $Repo..."
         Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing
         Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
 
-        $expectedLine = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ("(?i)\b" + [Regex]::Escape($asset) + "$") } | Select-Object -First 1
+        $expectedLine = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ("(?i)(?:^|\s)\*?" + [Regex]::Escape($asset) + "\s*$") } | Select-Object -First 1
         if (-not $expectedLine) {
             throw "SHA256SUMS.txt does not contain an entry for $asset"
         }
-        $expectedHash = ($expectedLine -split "\s+")[0].ToLowerInvariant()
+        $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
         $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualHash -ne $expectedHash) {
             throw "SHA-256 mismatch for $asset (expected $expectedHash, got $actualHash)"

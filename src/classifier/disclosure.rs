@@ -240,6 +240,22 @@ fn is_tls_block_error(err: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+fn is_capture_upload_error(err: Option<&str>) -> bool {
+    err.map(|e| {
+        e.contains("Failed to read request body")
+            || e.contains("Request body exceeded")
+            || e.contains("Request interrupted during shutdown")
+            || e.contains("Proxy request body memory budget")
+            || e.contains("Timed out reading request body")
+            || e.contains("Unexpected 101 Switching Protocols")
+    })
+    .unwrap_or(false)
+}
+
+fn normalize_host_key(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn is_interrupted_connect(rec: &CaptureRecord) -> bool {
     rec.method == "CONNECT"
         && rec
@@ -252,6 +268,7 @@ fn is_interrupted_connect(rec: &CaptureRecord) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn compute_privacy_score(
     health: RunHealth,
+    non_tls_degraded: bool,
     inspected_requests: usize,
     interrupted_connects: usize,
     truncated_records: usize,
@@ -361,7 +378,7 @@ fn compute_privacy_score(
             plural(n, "server", "servers")
         ));
     }
-    if health == RunHealth::Degraded || truncated_records > 0 || interrupted_connects > 0 {
+    if non_tls_degraded || truncated_records > 0 || interrupted_connects > 0 {
         provisional = true;
         score = (score - 8).min(79);
         breakdown.push("-8 Partial capture (incomplete run)".to_string());
@@ -388,6 +405,7 @@ fn compute_privacy_score(
 fn build_normal_summary(
     app_name: &str,
     health: RunHealth,
+    non_tls_degraded: bool,
     inspected_requests: usize,
     blocked_requests: usize,
     interrupted_connects: usize,
@@ -575,7 +593,7 @@ fn build_normal_summary(
         )
     };
 
-    let partial_suffix = if health != RunHealth::Ok && (!inspected_domains.is_empty() || !tls_blocked_hosts.is_empty()) {
+    let partial_suffix = if non_tls_degraded && (!inspected_domains.is_empty() || !tls_blocked_hosts.is_empty()) {
         " (Partial result)"
     } else {
         ""
@@ -710,6 +728,7 @@ fn build_normal_summary(
     if !partial_suffix.is_empty()
         && grade_label != "Partly Hidden"
         && grade_label != "Incomplete Capture"
+        && grade_label != "Blocked Inspection"
         && !grade_label.ends_with(partial_suffix)
     {
         grade_label.push_str(partial_suffix);
@@ -720,6 +739,7 @@ fn build_normal_summary(
 
     let (privacy_score, privacy_grade, score_provisional, score_breakdown) = compute_privacy_score(
         health,
+        non_tls_degraded,
         inspected_requests,
         interrupted_connects,
         truncated_records,
@@ -755,9 +775,10 @@ pub fn build_telemetry_report(
     let mut domain_map: BTreeMap<String, DomainAcc> = BTreeMap::new();
     let mut tls_blocked_set: BTreeSet<String> = BTreeSet::new();
     let mut interrupted_connects = 0usize;
+    let mut failed_uploads = 0usize;
     let mut inspected_requests = 0usize;
     let mut blocked_requests = 0usize;
-    let mut inspected_hosts: BTreeSet<&str> = BTreeSet::new();
+    let mut inspected_hosts: BTreeSet<String> = BTreeSet::new();
 
     for rec in records {
         // Count shutdown-interrupted CONNECT handshakes BEFORE endpoint/domain aggregation so
@@ -766,14 +787,17 @@ pub fn build_telemetry_report(
             interrupted_connects += 1;
             continue;
         }
+        let host_key = normalize_host_key(&rec.host);
         if is_tls_block_error(rec.error.as_deref()) {
             blocked_requests += 1;
-            tls_blocked_set.insert(rec.host.clone());
+            tls_blocked_set.insert(host_key.clone());
+        } else if is_capture_upload_error(rec.error.as_deref()) {
+            failed_uploads += 1;
         } else {
             inspected_requests += 1;
-            inspected_hosts.insert(rec.host.as_str());
+            inspected_hosts.insert(host_key.clone());
         }
-        let endpoint_key = format!("{} {}://{}{}", rec.method, rec.protocol, rec.host, rec.path);
+        let endpoint_key = format!("{} {}://{}{}", rec.method, rec.protocol, host_key, rec.path);
         let raw_body = if rec.request_body_base64.is_empty() {
             Vec::new()
         } else {
@@ -790,7 +814,7 @@ pub fn build_telemetry_report(
             .or_insert_with(|| EndpointAcc {
                 key: endpoint_key.clone(),
                 method: rec.method.clone(),
-                host: rec.host.clone(),
+                host: host_key.clone(),
                 path: rec.path.clone(),
                 requests: 0,
                 request_bytes: 0,
@@ -816,9 +840,9 @@ pub fn build_telemetry_report(
         }
 
         let dom = domain_map
-            .entry(rec.host.clone())
+            .entry(host_key.clone())
             .or_insert_with(|| DomainAcc {
-                host: rec.host.clone(),
+                host: host_key.clone(),
                 requests: 0,
                 request_bytes: 0,
                 endpoints: BTreeSet::new(),
@@ -855,7 +879,7 @@ pub fn build_telemetry_report(
             if obs.entropy > acc.max_entropy {
                 acc.max_entropy = obs.entropy;
             }
-            acc.hosts.insert(rec.host.clone());
+            acc.hosts.insert(host_key.clone());
             acc.endpoints.insert(endpoint_key.clone());
             ep.fields.insert(obs.path.clone());
             dom.fields.insert(obs.path);
@@ -966,7 +990,7 @@ pub fn build_telemetry_report(
         .unwrap_or(&0);
 
     let telemetry_status = if inspected_requests == 0 {
-        if manifest.truncated_records > 0 || interrupted_connects > 0 {
+        if manifest.truncated_records > 0 || interrupted_connects > 0 || failed_uploads > 0 {
             TelemetryStatus::Incomplete
         } else if blocked_requests > 0 {
             TelemetryStatus::Minimal
@@ -1004,7 +1028,27 @@ pub fn build_telemetry_report(
             plural(interrupted_connects, "connection was", "connections were")
         ));
     }
+    if failed_uploads > 0 {
+        if health == RunHealth::Ok {
+            health = RunHealth::Degraded;
+        }
+        health_notes.push(format!(
+            "{failed_uploads} outbound {} failed or timed out before body capture completed; results may be incomplete.",
+            plural(failed_uploads, "request", "requests")
+        ));
+    }
+    let non_tls_degraded = health != RunHealth::Ok;
     let tls_blocked_hosts: Vec<String> = tls_blocked_set.into_iter().collect();
+    if !tls_blocked_hosts.is_empty() {
+        if health == RunHealth::Ok {
+            health = RunHealth::Degraded;
+        }
+        health_notes.push(format!(
+            "TLS inspection was blocked or failed for {} {}; payloads sent there could not be inspected.",
+            tls_blocked_hosts.len(),
+            plural(tls_blocked_hosts.len(), "host", "hosts")
+        ));
+    }
     let inspected_domains: Vec<DomainSummary> = domains
         .iter()
         .filter(|d| inspected_hosts.contains(d.host.as_str()))
@@ -1013,6 +1057,7 @@ pub fn build_telemetry_report(
     let normal_summary = build_normal_summary(
         &manifest.app_name,
         health,
+        non_tls_degraded,
         inspected_requests,
         blocked_requests,
         interrupted_connects,

@@ -11,6 +11,8 @@ pub struct PrivacyPolicy {
     #[serde(deserialize_with = "deserialize_min_score")]
     pub min_score: Option<u8>,
     pub require_healthy: bool,
+    pub deny_tls_blocked: bool,
+    pub deny_provisional: bool,
     pub deny_telemetry_domains: bool,
     pub deny_categories: Vec<FieldRiskCategory>,
     pub deny_domains: Vec<String>,
@@ -32,6 +34,15 @@ impl PrivacyPolicy {
                 let norm = normalize_host(pat);
                 if norm.is_empty() {
                     anyhow::bail!("{field} contains an empty domain pattern");
+                }
+                if norm.contains("://")
+                    || norm.contains('/')
+                    || norm.contains(':')
+                    || norm.chars().any(char::is_whitespace)
+                {
+                    anyhow::bail!(
+                        "{field} pattern \"{pat}\" must be a bare hostname or \"*.example.com\" (no scheme, path, or port)"
+                    );
                 }
                 if let Some(rest) = norm.strip_prefix("*.") {
                     if rest.is_empty() || rest.contains('*') || rest.starts_with('.') {
@@ -117,6 +128,28 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
                 "Capture health is {}, but a healthy run is required",
                 report.health.as_str()
             ),
+        ));
+    }
+    if policy.deny_tls_blocked && !report.tls_blocked_hosts.is_empty() {
+        for host in report
+            .tls_blocked_hosts
+            .iter()
+            .map(|h| normalize_host(h))
+            .filter(|h| !h.is_empty())
+            .collect::<BTreeSet<_>>()
+        {
+            let mut item = violation(
+                "denyTlsBlocked",
+                format!("TLS inspection was blocked for {host}"),
+            );
+            item.host = Some(host);
+            violations.push(item);
+        }
+    }
+    if policy.deny_provisional && report.normal_summary.score_provisional {
+        violations.push(violation(
+            "denyProvisional",
+            "Privacy score is provisional due to incomplete or TLS-blocked capture",
         ));
     }
     if policy.deny_telemetry_domains && report.summary.telemetry_domains > 0 {

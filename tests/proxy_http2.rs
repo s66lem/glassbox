@@ -476,7 +476,13 @@ async fn http2_tunnel_captures_unexpected_upstream_upgrade() {
             record.response_headers.as_ref().unwrap()["upgrade"],
             "websocket"
         );
-        assert_eq!(record.error, None);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Unexpected 101 Switching Protocols")
+        );
     })
     .await
     .unwrap();
