@@ -34,7 +34,7 @@ flate2 = "1"
 form_urlencoded = "1"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"

@@ -5,15 +5,18 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::Utc;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::header::{self, HeaderName, HeaderValue};
+use http::uri::Authority;
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::client::conn::http1 as client_http1;
-use hyper::server::conn::http1 as server_http1;
+use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
+use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
+use hyper::upgrade::{self, OnUpgrade};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::future::Future;
@@ -37,6 +40,7 @@ const MAX_CAPTURE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS_IN_MEMORY: usize = 10_000;
 const DEFAULT_MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 128;
+const MAX_HTTP2_STREAMS: u32 = 16;
 const MAX_SHARED_BODY_KIB: usize = 32 * 1024; // 32 MiB budget strictly for in-flight request-body forwarding
 const MAX_CAPTURE_PREFIX_BUDGET_KIB: usize = 16 * 1024; // 16 MiB separate non-blocking budget for retained Base64 capture prefixes
 const UPSTREAM_POOL_IDLE_TTL: Duration = Duration::from_secs(15);
@@ -279,9 +283,10 @@ struct RecordSink {
 }
 
 type UpstreamPoolKey = (String, String, String, u16);
+type Http1Sender = client_http1::SendRequest<Full<Bytes>>;
 
 struct PooledSender {
-    sender: client_http1::SendRequest<Full<Bytes>>,
+    sender: Http1Sender,
     returned_at: Instant,
 }
 
@@ -296,6 +301,7 @@ struct ProxyState {
     ca: Arc<CleanRoomCA>,
     attributor: Arc<ProcessAttributor>,
     upstream_tls: TlsConnector,
+    upstream_http1_tls: TlsConnector,
     upstream_pool: Mutex<HashMap<UpstreamPoolKey, Vec<PooledSender>>>,
     max_body_bytes: usize,
     proxy_port: u16,
@@ -312,10 +318,7 @@ struct ProxyState {
 }
 
 impl ProxyState {
-    fn take_pooled_sender(
-        &self,
-        key: &UpstreamPoolKey,
-    ) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+    fn take_pooled_sender(&self, key: &UpstreamPoolKey) -> Option<Http1Sender> {
         let mut pool = self.upstream_pool.lock().ok()?;
         let list = pool.get_mut(key)?;
         while let Some(item) = list.pop() {
@@ -326,11 +329,7 @@ impl ProxyState {
         None
     }
 
-    fn return_pooled_sender(
-        &self,
-        key: UpstreamPoolKey,
-        sender: client_http1::SendRequest<Full<Bytes>>,
-    ) {
+    fn return_pooled_sender(&self, key: UpstreamPoolKey, sender: Http1Sender) {
         if !sender.is_ready() {
             return;
         }
@@ -364,6 +363,31 @@ impl ProxyState {
             list.push(handle);
         }
     }
+
+    fn spawn_worker<F>(&self, future: F)
+    where
+        F: Future + Send + 'static,
+    {
+        let mut shutdown = self.shutdown_rx.clone();
+        self.track_worker(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => {}
+                _ = future => {}
+            }
+        }));
+    }
+}
+
+// Hyper drives each HTTP/2 stream in its own task. Include those tasks in the
+// shutdown drain so request guards finish recording before the spool is closed.
+#[derive(Clone)]
+struct ProxyExecutor(Arc<ProxyState>);
+
+impl<F: Future + Send + 'static> hyper::rt::Executor<F> for ProxyExecutor {
+    fn execute(&self, future: F) {
+        self.0.spawn_worker(future);
+    }
 }
 
 pub struct GlassboxMitmProxy {
@@ -395,9 +419,12 @@ impl GlassboxMitmProxy {
                 .add(CertificateDer::from(der))
                 .context("Failed to add custom upstream CA DER")?;
         }
-        let client_cfg = ClientConfig::builder()
+        let mut client_cfg = ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let upstream_http1_tls = TlsConnector::from(Arc::new(client_cfg.clone()));
+        client_cfg.alpn_protocols.insert(0, b"h2".to_vec());
         let upstream_tls = TlsConnector::from(Arc::new(client_cfg));
 
         let spool = if let Some(path) = options.spool_path {
@@ -425,6 +452,7 @@ impl GlassboxMitmProxy {
             ca: Arc::clone(&ca),
             attributor: Arc::clone(&attributor),
             upstream_tls,
+            upstream_http1_tls,
             upstream_pool: Mutex::new(HashMap::new()),
             max_body_bytes,
             proxy_port: port,
@@ -735,6 +763,52 @@ fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
     out
 }
 
+fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .map(<[u8]>::trim_ascii)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    connection_options(headers).any(|option| option.eq_ignore_ascii_case(b"upgrade"))
+        && headers
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let options: Vec<_> = connection_options(headers)
+        .filter_map(|option| HeaderName::from_bytes(option).ok())
+        .collect();
+    for name in options {
+        headers.remove(name);
+    }
+    for name in [
+        header::CONNECTION,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+    ] {
+        headers.remove(name);
+    }
+}
+
+async fn relay_upgrade(downstream: OnUpgrade, upstream: OnUpgrade) {
+    if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
+        let _ = tokio::io::copy_bidirectional(
+            &mut TokioIo::new(downstream),
+            &mut TokioIo::new(upstream),
+        )
+        .await;
+    }
+}
+
 async fn handle_outer_request(
     req: Request<Incoming>,
     conn_proc: Arc<ProcessAttribution>,
@@ -894,12 +968,9 @@ async fn serve_https_tunnel(
 ) -> Result<()> {
     let start = Instant::now();
     let captured_sni: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let resolver = state
+    let server_cfg = state
         .ca
-        .resolver_for_host(connect_host.clone(), Some(Arc::clone(&captured_sni)));
-    let server_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
+        .server_config(connect_host.clone(), Arc::clone(&captured_sni));
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
     // Only count active TLS handshake in `in_flight` (never idle keep-alive tunnel time).
@@ -969,47 +1040,62 @@ async fn serve_https_tunnel(
         port,
     };
 
+    let is_http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let negotiated_protocol = if is_http2 { "HTTP/2" } else { "HTTP/1.1" };
     let io = TokioIo::new(WriteTimeoutStream::new(tls_stream, Duration::from_secs(30)));
-    let handled_any = Arc::new(AtomicUsize::new(0));
-    let handled_flag = Arc::clone(&handled_any);
+    let (handled_tx, mut handled_rx) = watch::channel(false);
     let h_for_err = sni_host;
     let proc_for_err = Arc::clone(&conn_proc);
     let st_for_err = Arc::clone(&state);
 
     let svc = service_fn(move |req| {
-        handled_flag.fetch_add(1, Ordering::Relaxed);
+        handled_tx.send_if_modified(|handled| !std::mem::replace(handled, true));
         let tgt = target.clone();
         let proc_ref = Arc::clone(&conn_proc);
         let st = Arc::clone(&state);
         async move {
-            Ok::<_, hyper::Error>(
-                forward_and_capture(req, "https", Some(tgt), proc_ref, st).await,
-            )
+            Ok::<_, hyper::Error>(forward_and_capture(req, "https", Some(tgt), proc_ref, st).await)
         }
     });
 
     let mut shutdown_rx = st_for_err.shutdown_rx.clone();
-    let conn = server_http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(10))
-        .preserve_header_case(true)
-        .serve_connection(io, svc);
-    let res = tokio::select! {
-        r = conn => Some(r),
-        _ = shutdown_rx.changed() => None,
+    let conn_error = if is_http2 {
+        let conn = server_http2::Builder::new(ProxyExecutor(Arc::clone(&st_for_err)))
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(MAX_HTTP2_STREAMS)
+            .keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .serve_connection(io, svc);
+        tokio::select! {
+            r = conn => r.err().map(|err| err.to_string()),
+            Err(_) = tokio::time::timeout(
+                Duration::from_secs(10),
+                handled_rx.wait_for(|handled| *handled),
+            ) => Some("Timed out waiting for the first request".to_string()),
+            _ = shutdown_rx.changed() => None,
+        }
+    } else {
+        let conn = server_http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(10))
+            .preserve_header_case(true)
+            .serve_connection(io, svc)
+            .with_upgrades();
+        tokio::select! {
+            r = conn => r.err().map(|err| err.to_string()),
+            _ = shutdown_rx.changed() => None,
+        }
     };
 
-    if let Some(Err(err)) = res {
-        if handled_any.load(Ordering::Relaxed) == 0 {
-            record_tunnel_error(
-                &st_for_err,
-                h_for_err,
-                port,
-                &proc_for_err,
-                start,
-                format!("Post-TLS protocol error (non-HTTP/1.1 or HTTP/2/gRPC): {err}"),
-            );
-        }
+    if let Some(err) = conn_error.filter(|_| !*handled_rx.borrow()) {
+        record_tunnel_error(
+            &st_for_err,
+            h_for_err,
+            port,
+            &proc_for_err,
+            start,
+            format!("Post-TLS protocol error ({negotiated_protocol}): {err}"),
+        );
     }
     Ok(())
 }
@@ -1065,7 +1151,12 @@ impl Drop for RequestRecordGuard {
         if let Some(mut rec) = self.record.take() {
             rec.duration_ms = self.req_start.elapsed().as_millis() as u64;
             if rec.error.is_none() {
-                rec.error = Some("Interrupted during proxy shutdown".to_string());
+                let error = if *self.state.shutdown_rx.borrow() {
+                    "Interrupted during proxy shutdown"
+                } else {
+                    "Downstream client disconnected during request"
+                };
+                rec.error = Some(error.to_string());
             }
             push_record_with_omission(&self.state, rec, self.prefix_omitted);
         }
@@ -1198,7 +1289,7 @@ async fn read_bounded_request_body(
 }
 
 async fn forward_and_capture(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     protocol: &str,
     tunnel_target: Option<TunnelTarget>,
     conn_proc: Arc<ProcessAttribution>,
@@ -1215,56 +1306,68 @@ async fn forward_and_capture(
 
     let method = req.method().clone();
     let default_port = if protocol == "https" { 443 } else { 80 };
-
-    let (connect_host, sni_host, port, path, query) = if let Some(tgt) = tunnel_target {
-        (
-            tgt.connect_host,
-            tgt.sni_host,
-            tgt.port,
-            req.uri().path().to_string(),
-            req.uri().query().unwrap_or("").to_string(),
-        )
-    } else if let Some(auth) = req.uri().authority() {
-        let (h, p) = parse_authority(auth.as_str(), default_port);
-        (
-            h.clone(),
-            h,
-            p,
-            req.uri().path().to_string(),
-            req.uri().query().unwrap_or("").to_string(),
-        )
+    if method == Method::CONNECT {
+        return plain_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Nested CONNECT is unsupported",
+        );
+    }
+    let authority = if let Some(authority) = req.uri().authority() {
+        Some(authority.clone())
+    } else if let Some(host) = req.headers().get(header::HOST) {
+        host.to_str().ok().and_then(|value| value.parse().ok())
     } else {
-        let host_hdr = req
-            .headers()
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
-        let (h, p) = parse_authority(host_hdr, default_port);
-        (
-            h.clone(),
-            h,
-            p,
-            req.uri().path().to_string(),
-            req.uri().query().unwrap_or("").to_string(),
-        )
+        tunnel_target.as_ref().and_then(|target| {
+            format_host_port(&target.sni_host, target.port, default_port)
+                .parse::<Authority>()
+                .ok()
+        })
     };
+    let Some(authority) = authority.filter(|authority| {
+        !authority.host().is_empty()
+            && !authority.as_str().contains('@')
+            && (authority.as_str() == authority.host() || authority.port().is_some())
+    }) else {
+        return plain_response(StatusCode::BAD_REQUEST, "Invalid request authority");
+    };
+    let display_host = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let port = authority.port_u16().unwrap_or(default_port);
+    // The request authority describes the HTTP target, while CONNECT and SNI
+    // still determine where the established tunnel dials and verifies TLS.
+    let target = tunnel_target.unwrap_or_else(|| TunnelTarget {
+        connect_host: display_host.clone(),
+        sni_host: display_host.clone(),
+        port,
+    });
 
-    if is_self_proxy_loop(&connect_host, port, state.proxy_port) {
+    if is_self_proxy_loop(&target.connect_host, target.port, state.proxy_port)
+        || is_self_proxy_loop(&display_host, port, state.proxy_port)
+    {
         return plain_response(
             StatusCode::LOOP_DETECTED,
             "Refusing proxy self-loop request",
         );
     }
 
-    let display_host = sni_host.clone();
-    let authority_str = format_host_port(&display_host, port, default_port);
-    let path_and_query = if query.is_empty() {
-        path.clone()
-    } else {
-        format!("{path}?{query}")
+    let path_and_query = req.uri().path_and_query().map_or("/", |path| path.as_str());
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let upstream_uri = match Uri::builder()
+        .scheme(protocol)
+        .authority(authority)
+        .path_and_query(path_and_query)
+        .build()
+    {
+        Ok(uri) => uri,
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Invalid request target"),
     };
-    let full_url = format!("{protocol}://{authority_str}{path_and_query}");
     let orig_headers = req.headers().clone();
+    let downstream_upgrade = (req.version() == Version::HTTP_11
+        && is_websocket_upgrade(&orig_headers))
+    .then(|| upgrade::on(&mut req));
     let content_length = orig_headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
@@ -1277,7 +1380,7 @@ async fn forward_and_capture(
         scenario,
         protocol: protocol.to_string(),
         method: method.to_string(),
-        url: full_url,
+        url: upstream_uri.to_string(),
         host: display_host,
         port,
         path,
@@ -1335,25 +1438,43 @@ async fn forward_and_capture(
         Duration::from_secs(20),
         send_upstream_headers(
             &state,
-            protocol,
-            &connect_host,
-            &sni_host,
-            port,
+            &target,
             &method,
-            &path_and_query,
+            upstream_uri,
             &orig_headers,
             forward_body,
+            downstream_upgrade.is_some(),
         ),
     )
     .await;
 
     match upstream_res {
-        Ok(Ok((resp, sender, pool_key))) => {
+        Ok(Ok((mut resp, upstream_connection))) => {
             let status = resp.status();
-            let resp_headers = resp.headers().clone();
+            let websocket_accepted = is_websocket_upgrade(resp.headers());
+            let mut resp_headers = resp.headers().clone();
             if let Some(rec) = guard.record_mut() {
                 rec.response_status = Some(status.as_u16());
                 rec.response_headers = Some(headers_to_map(&resp_headers));
+            }
+            strip_hop_headers(&mut resp_headers);
+            let mut response = Response::new(ChannelBody::empty());
+            *response.status_mut() = status;
+            *response.headers_mut() = resp_headers;
+
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                if let Some(rec) = guard.record_mut() {
+                    rec.response_body_bytes = Some(0);
+                }
+                guard.finish_now();
+                if let Some(downstream) = downstream_upgrade.filter(|_| websocket_accepted) {
+                    state.spawn_worker(relay_upgrade(downstream, upgrade::on(&mut resp)));
+                    let headers = response.headers_mut();
+                    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+                    return response;
+                }
+                return plain_response(StatusCode::BAD_GATEWAY, "Unexpected upstream upgrade");
             }
 
             // Finalize known-empty responses immediately without spawning a producer task
@@ -1362,22 +1483,13 @@ async fn forward_and_capture(
                 || matches!(status.as_u16(), 204 | 304)
                 || resp.body().is_end_stream();
             if is_empty_resp {
-                state.return_pooled_sender(pool_key, sender);
+                upstream_connection.recycle(&state);
                 if let Some(rec) = guard.record_mut() {
                     rec.response_body_bytes = Some(0);
                 }
                 guard.finish_now();
                 drop(retained_permit);
-                let mut builder = Response::builder().status(status);
-                for (k, v) in &resp_headers {
-                    if k.as_str().eq_ignore_ascii_case("transfer-encoding") {
-                        continue;
-                    }
-                    builder = builder.header(k, v);
-                }
-                return builder
-                    .body(ChannelBody::empty())
-                    .unwrap_or_else(|_| Response::new(ChannelBody::empty()));
+                return response;
             }
 
             let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
@@ -1413,9 +1525,11 @@ async fn forward_and_capture(
                         f = tokio::time::timeout(Duration::from_secs(30), incoming_body.frame()) => f,
                     };
                     match next_frame {
-                        Ok(Some(Ok(frame))) => {
-                            if let Some(d) = frame.data_ref() {
-                                total_resp_bytes += d.len();
+                        Ok(Some(Ok(mut frame))) => {
+                            if let Some(data) = frame.data_ref() {
+                                total_resp_bytes += data.len();
+                            } else if let Some(trailers) = frame.trailers_mut() {
+                                strip_hop_headers(trailers);
                             }
                             let send_res = tokio::select! {
                                 _ = shutdown_rx.changed() => {
@@ -1446,7 +1560,7 @@ async fn forward_and_capture(
                             break;
                         }
                         Ok(None) => {
-                            stream_state.return_pooled_sender(pool_key, sender);
+                            upstream_connection.recycle(&stream_state);
                             break;
                         }
                         Err(_) => {
@@ -1468,19 +1582,10 @@ async fn forward_and_capture(
             });
             state.track_worker(worker);
 
-            let mut builder = Response::builder().status(status);
-            for (k, v) in &resp_headers {
-                if k.as_str().eq_ignore_ascii_case("transfer-encoding") {
-                    continue;
-                }
-                builder = builder.header(k, v);
-            }
-            builder
-                .body(ChannelBody {
-                    rx,
-                    terminal_err: Some(terminal_err),
-                })
-                .unwrap_or_else(|_| Response::new(ChannelBody::empty()))
+            response.map(|_| ChannelBody {
+                rx,
+                terminal_err: Some(terminal_err),
+            })
         }
         Ok(Err(UpstreamDialError::SelfLoop)) => {
             // Do not record refused self-loop probes as captured app telemetry.
@@ -1510,124 +1615,150 @@ async fn forward_and_capture(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+enum UpstreamConnection {
+    Http1(UpstreamPoolKey, Http1Sender),
+    Http2 {
+        // Keep the sender alive until the response body has been drained.
+        _sender: client_http2::SendRequest<Full<Bytes>>,
+    },
+}
+
+impl UpstreamConnection {
+    fn recycle(self, state: &ProxyState) {
+        if let Self::Http1(key, sender) = self {
+            state.return_pooled_sender(key, sender);
+        }
+    }
+}
+
 async fn send_upstream_headers(
-    state: &ProxyState,
-    protocol: &str,
-    connect_host: &str,
-    sni_host: &str,
-    port: u16,
+    state: &Arc<ProxyState>,
+    target: &TunnelTarget,
     method: &Method,
-    path_and_query: &str,
+    uri: Uri,
     orig_headers: &HeaderMap,
     body: Bytes,
-) -> std::result::Result<
-    (
-        Response<Incoming>,
-        client_http1::SendRequest<Full<Bytes>>,
-        UpstreamPoolKey,
-    ),
-    UpstreamDialError,
-> {
-    let default_port = if protocol == "https" { 443 } else { 80 };
-    let build_req = |b: Bytes| -> std::result::Result<Request<Full<Bytes>>, UpstreamDialError> {
-        let mut req_builder = Request::builder().method(method.clone()).uri(
-            path_and_query
-                .parse::<Uri>()
-                .unwrap_or_else(|_| Uri::from_static("/")),
-        );
-        let mut has_host = false;
-        for (k, v) in orig_headers {
-            let lower = k.as_str().to_ascii_lowercase();
-            if lower == "proxy-connection"
-                || lower == "proxy-authorization"
-                || lower == "proxy-authenticate"
-                || lower == "transfer-encoding"
-            {
-                continue;
-            }
-            if lower == "host" {
-                has_host = true;
-            }
-            req_builder = req_builder.header(k, v);
+    websocket_upgrade: bool,
+) -> std::result::Result<(Response<Incoming>, UpstreamConnection), UpstreamDialError> {
+    let protocol = uri.scheme_str().expect("upstream URI has a scheme");
+    let pool_key = (
+        protocol.to_string(),
+        target.connect_host.clone(),
+        target.sni_host.clone(),
+        target.port,
+    );
+    let mut req = Request::new(Full::new(body));
+    *req.method_mut() = method.clone();
+    *req.headers_mut() = orig_headers.clone();
+    strip_hop_headers(req.headers_mut());
+    req.headers_mut().remove(header::HOST);
+    req.headers_mut().remove(header::TRAILER);
+
+    let build_http1 = |mut req: Request<Full<Bytes>>| {
+        let authority = uri.authority().expect("upstream URI has an authority");
+        let path = uri.path_and_query().expect("upstream URI has a path");
+        *req.uri_mut() = Uri::from(path.clone());
+        let host = HeaderValue::from_str(authority.as_str())
+            .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
+        req.headers_mut().insert(header::HOST, host);
+        // HTTP/2 can split Cookie into multiple fields. HTTP/1.1 requires one.
+        let cookies = req.headers().get_all(header::COOKIE);
+        if cookies.iter().count() > 1 {
+            let joined = cookies
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect::<Vec<_>>()
+                .join(&b"; "[..]);
+            let mut value = HeaderValue::from_bytes(&joined)
+                .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
+            value.set_sensitive(true);
+            req.headers_mut().insert(header::COOKIE, value);
         }
-        if !has_host {
-            let host_val = format_host_port(sni_host, port, default_port);
-            if let Ok(hv) = HeaderValue::from_str(&host_val) {
-                req_builder = req_builder.header(HeaderName::from_static("host"), hv);
-            }
+        if websocket_upgrade {
+            req.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            req.headers_mut()
+                .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         }
-        req_builder
-            .body(Full::new(b))
-            .map_err(|e| UpstreamDialError::Other(e.to_string()))
+        Ok(req)
     };
 
-    let pool_key: UpstreamPoolKey = (
-        protocol.to_string(),
-        connect_host.to_string(),
-        sni_host.to_string(),
-        port,
-    );
     let is_idempotent = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
 
     // Only reuse pooled keep-alive connections for idempotent methods (prevents sporadic
     // 502s on POST/PUT/PATCH if upstream closed an idle socket just before dispatch).
-    if is_idempotent {
+    if is_idempotent && !websocket_upgrade {
         if let Some(mut pooled) = state.take_pooled_sender(&pool_key) {
             if pooled.ready().await.is_ok() {
-                if let Ok(resp) = pooled.send_request(build_req(body.clone())?).await {
-                    return Ok((resp, pooled, pool_key));
+                if let Ok(resp) = pooled.send_request(build_http1(req.clone())?).await {
+                    return Ok((resp, UpstreamConnection::Http1(pool_key, pooled)));
                 }
             }
         }
     }
 
+    let TunnelTarget {
+        connect_host,
+        sni_host,
+        port,
+    } = target;
+    let port = *port;
     let addrs = resolve_and_validate_upstream(connect_host, port, state.proxy_port).await?;
-    let tcp = TcpStream::connect(addrs.as_slice())
-        .await
-        .map_err(|e| UpstreamDialError::Other(format!("TCP connect failed to {connect_host}:{port}: {e}")))?;
+    let tcp = TcpStream::connect(addrs.as_slice()).await.map_err(|e| {
+        UpstreamDialError::Other(format!("TCP connect failed to {connect_host}:{port}: {e}"))
+    })?;
 
-    let mut driver_shutdown = state.shutdown_rx.clone();
     let mut sender = if protocol == "https" {
-        let server_name = ServerName::try_from(sni_host.to_string())
-            .map_err(|_| UpstreamDialError::Other(format!("Invalid TLS server name: {sni_host}")))?;
-        let tls_stream = state
-            .upstream_tls
+        let server_name = ServerName::try_from(sni_host.clone()).map_err(|_| {
+            UpstreamDialError::Other(format!("Invalid TLS server name: {sni_host}"))
+        })?;
+        let connector = if websocket_upgrade {
+            &state.upstream_http1_tls
+        } else {
+            &state.upstream_tls
+        };
+        let tls_stream = connector
             .connect(server_name, tcp)
             .await
             .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
-        let timed_tls = WriteTimeoutStream::new(tls_stream, Duration::from_secs(20));
-        let (sender, conn) = client_http1::handshake(TokioIo::new(timed_tls))
-            .await
-            .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
-        let driver = tokio::spawn(async move {
-            tokio::select! {
-                _ = conn => {}
-                _ = driver_shutdown.changed() => {}
-            }
-        });
-        state.track_worker(driver);
-        sender
+        let is_http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        let io = TokioIo::new(WriteTimeoutStream::new(tls_stream, Duration::from_secs(20)));
+        if is_http2 {
+            let (mut sender, conn) = client_http2::Builder::new(ProxyExecutor(Arc::clone(state)))
+                .handshake(io)
+                .await
+                .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
+            state.spawn_worker(conn);
+            *req.version_mut() = Version::HTTP_2;
+            *req.uri_mut() = uri;
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
+            return Ok((resp, UpstreamConnection::Http2 { _sender: sender }));
+        }
+        connect_http1(state, io).await?
     } else {
-        let timed_tcp = WriteTimeoutStream::new(tcp, Duration::from_secs(20));
-        let (sender, conn) = client_http1::handshake(TokioIo::new(timed_tcp))
-            .await
-            .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
-        let driver = tokio::spawn(async move {
-            tokio::select! {
-                _ = conn => {}
-                _ = driver_shutdown.changed() => {}
-            }
-        });
-        state.track_worker(driver);
-        sender
+        let io = TokioIo::new(WriteTimeoutStream::new(tcp, Duration::from_secs(20)));
+        connect_http1(state, io).await?
     };
 
     let resp = sender
-        .send_request(build_req(body)?)
+        .send_request(build_http1(req)?)
         .await
         .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
-    Ok((resp, sender, pool_key))
+    Ok((resp, UpstreamConnection::Http1(pool_key, sender)))
+}
+
+async fn connect_http1(
+    state: &ProxyState,
+    io: impl hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+) -> Result<Http1Sender, UpstreamDialError> {
+    let (sender, conn) = client_http1::handshake(io)
+        .await
+        .map_err(|e| UpstreamDialError::Other(e.to_string()))?;
+    state.spawn_worker(conn.with_upgrades());
+    Ok(sender)
 }
 
 fn push_record(state: &ProxyState, record: CaptureRecord) {

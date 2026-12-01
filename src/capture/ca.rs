@@ -8,6 +8,7 @@ use rcgen::{
 use rustls::crypto::ring::sign::any_ecdsa_type;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -166,6 +167,18 @@ impl CleanRoomCA {
             fallback_host,
             captured_sni,
         })
+    }
+
+    pub(super) fn server_config(
+        self: &Arc<Self>,
+        fallback_host: String,
+        captured_sni: Arc<Mutex<Option<String>>>,
+    ) -> ServerConfig {
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(self.resolver_for_host(fallback_host, Some(captured_sni)));
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config
     }
 }
 
