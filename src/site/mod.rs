@@ -3,7 +3,7 @@ use crate::diff::markdown::render_diff_markdown;
 use crate::types::{
     DiffVerdict, FieldRiskCategory, RunHealth, TelemetryReport, TelemetryStatus, VersionDiff,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -300,11 +300,19 @@ tr:last-child td { border-bottom: none; }
 .disclosure-high { border-left-color: var(--danger); }
 .disclosure-medium { border-left-color: var(--warn); }
 .disclosure-low { border-left-color: var(--accent-2); }
-.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.controls { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
 input[type="search"] {
   background: var(--surface); color: var(--text); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem; width: min(280px, 100%);
 }
+.grade-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.grade-filter {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 0.8rem; cursor: pointer;
+}
+.grade-filter:hover, .grade-filter[aria-pressed="true"] { background: var(--surface-alt); color: var(--text); }
+.grade-filter:focus-visible, input[type="search"]:focus-visible { outline: 2px solid var(--accent); }
 .diff-add { color: var(--danger); font-weight: 600; }
 .diff-rem { color: var(--clean); font-weight: 600; }
 .plain-list { margin: 8px 0 0; padding-left: 20px; }
@@ -926,6 +934,63 @@ fn render_diff_page(diff: &VersionDiff) -> String {
     )
 }
 
+fn push_app_filter_attributes(out: &mut String, r: &TelemetryReport) {
+    let ns = &r.normal_summary;
+    let grade = match ns.privacy_grade.as_str() {
+        grade @ ("A" | "B" | "C" | "D" | "F") if ns.privacy_score.is_some() => grade,
+        _ => "—",
+    };
+    let search = format!(
+        "{} {} {} {} {} {} {} {} {}",
+        r.app_name,
+        r.app_slug,
+        r.version,
+        r.app_kind.as_str(),
+        r.health.as_str(),
+        r.summary.telemetry_status.as_str(),
+        ns.grade_label,
+        ns.bottom_line,
+        r.domains
+            .iter()
+            .map(|d| d.host.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let _ = write!(out, " data-grade=\"{grade}\" data-row=\"");
+    push_esc(out, &search.to_lowercase());
+    out.push('"');
+}
+
+const APP_FILTER_SCRIPT: &str = r#"<script>
+(function () {
+  const input = document.getElementById('app-filter');
+  const grades = document.querySelectorAll('[data-filter-grade]');
+  const entries = document.querySelectorAll('[data-row][data-grade]');
+  const empty = document.getElementById('app-filter-empty');
+  let grade = '';
+  function filter() {
+    const terms = input.value.trim().toLowerCase().split(/\s+/);
+    let any = false;
+    entries.forEach(function (entry) {
+      const match = (!grade || entry.dataset.grade === grade) &&
+        terms.every(function (term) { return entry.dataset.row.includes(term); });
+      entry.hidden = !match;
+      any = any || match;
+    });
+    empty.hidden = any || !entries.length;
+  }
+  input.addEventListener('input', filter);
+  grades.forEach(function (button) {
+    button.addEventListener('click', function () {
+      grade = button.dataset.filterGrade;
+      grades.forEach(function (item) { item.setAttribute('aria-pressed', String(item === button)); });
+      filter();
+    });
+  });
+  filter();
+})();
+</script>"#;
+
 fn render_index_page(
     reports: &[TelemetryReport],
     diffs: &[VersionDiff],
@@ -936,11 +1001,26 @@ fn render_index_page(
     let unique_apps: BTreeSet<&str> = reports.iter().map(|r| r.app_slug.as_str()).collect();
     let total_fields: usize = reports.iter().map(|r| r.summary.unique_fields).sum();
 
-    // ==================== NORMAL PERSON VIEW ====================
     b.push_str("<div class=\"view-normal\">");
     b.push_str("<h1 style=\"margin:0 0 6px;\">What Does Your Software Send Home?</h1>");
-    b.push_str("<p class=\"subtitle\">Plain-English privacy X-Rays from clean-room tests — zero jargon. Switch to <strong>Technical</strong> above for raw payloads and schemas.</p>");
+    b.push_str("<p class=\"subtitle\">Plain-English privacy X-Rays from clean-room tests — zero jargon. Switch to <strong>Technical</strong> above for raw payloads and schemas.</p></div>");
+    b.push_str("<div class=\"view-tech\"><h1 style=\"margin:0 0 6px;\">Runtime Telemetry X-Ray Index</h1><p class=\"subtitle\">Automated clean-room HTTPS MITM captures, normalized payload schemas, and version-to-version privacy diffs.</p></div>");
+    b.push_str("<div class=\"controls\"><input type=\"search\" id=\"app-filter\" placeholder=\"Search apps...\" aria-label=\"Search apps\"><div class=\"grade-filters\" role=\"group\" aria-label=\"Privacy grade\">");
+    for (value, label) in [
+        ("", "All"),
+        ("A", "A"),
+        ("B", "B"),
+        ("C", "C"),
+        ("D", "D"),
+        ("F", "F"),
+        ("—", "—"),
+    ] {
+        let _ = write!(b, "<button type=\"button\" class=\"grade-filter\" data-filter-grade=\"{value}\" aria-pressed=\"{}\"{}>{label}</button>", value.is_empty(), if value == "—" { " aria-label=\"No grade\"" } else { "" });
+    }
+    b.push_str("</div></div><p id=\"app-filter-empty\" class=\"subtitle\" role=\"status\" hidden>No apps match these filters.</p>");
 
+    // ==================== NORMAL PERSON VIEW ====================
+    b.push_str("<div class=\"view-normal\">");
     b.push_str("<h2 class=\"section-title\">Checked Apps</h2><div class=\"grid grid-2\">");
     if reports.is_empty() {
         b.push_str("<div class=\"card\" style=\"color:var(--muted);\">No apps audited yet.</div>");
@@ -953,8 +1033,10 @@ fn render_index_page(
             );
             let _ = write!(
                 b,
-                "<a class=\"card\" style=\"display:block;color:inherit;\" href=\"{href}\"><div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px;\"><strong>"
+                "<a class=\"card\" style=\"display:block;color:inherit;\" href=\"{href}\""
             );
+            push_app_filter_attributes(&mut b, r);
+            b.push_str("><div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px;\"><strong>");
             push_esc(&mut b, &r.app_name);
             b.push_str(" <code style=\"color:var(--accent);\">v");
             push_esc(&mut b, &r.version);
@@ -1024,8 +1106,6 @@ fn render_index_page(
 
     // ==================== TECHNICAL PERSON VIEW ====================
     b.push_str("<div class=\"view-tech\">");
-    b.push_str("<h1 style=\"margin:0 0 6px;\">Runtime Telemetry X-Ray Index</h1>");
-    b.push_str("<p class=\"subtitle\">Automated clean-room HTTPS MITM captures, normalized payload schemas, and version-to-version privacy diffs.</p>");
 
     let _ = write!(
         b,
@@ -1090,10 +1170,9 @@ fn render_index_page(
     b.push_str("</div>");
 
     b.push_str("<h2 class=\"section-title\">Audited App Snapshots</h2>\
-<div class=\"controls\"><input type=\"search\" id=\"app-filter\" placeholder=\"Search app, version, kind, or status...\" style=\"min-width:280px;\"></div>\
 <div class=\"card\" style=\"overflow-x:auto;\"><table>\
 <thead><tr><th>Application</th><th>Kind</th><th>Health</th><th>Status</th><th>Domains</th><th>Fields</th><th>Traffic</th></tr></thead>\
-<tbody id=\"app-tbody\">");
+<tbody>");
     if reports.is_empty() {
         b.push_str("<tr><td colspan=\"7\" style=\"color:var(--muted);\">No reports generated yet.</td></tr>");
     } else {
@@ -1103,18 +1182,9 @@ fn render_index_page(
                 safe_path_segment(&r.app_slug),
                 safe_path_segment(&r.version)
             );
-            let row_key = format!(
-                "{} {} {} {} {}",
-                r.app_name,
-                r.app_slug,
-                r.version,
-                r.app_kind.as_str(),
-                r.summary.telemetry_status.as_str()
-            )
-            .to_ascii_lowercase();
-            b.push_str("<tr data-row=\"");
-            push_esc(&mut b, &row_key);
-            let _ = write!(b, "\"><td><a href=\"{href}\"><strong>");
+            b.push_str("<tr");
+            push_app_filter_attributes(&mut b, r);
+            let _ = write!(b, "><td><a href=\"{href}\"><strong>");
             push_esc(&mut b, &r.app_name);
             b.push_str("</strong></a> <code style=\"color:var(--accent);\">v");
             push_esc(&mut b, &r.version);
@@ -1136,7 +1206,7 @@ fn render_index_page(
     }
     b.push_str("</tbody></table></div></div>");
 
-    b.push_str("<script>(function(){var i=document.getElementById('app-filter');if(i){i.addEventListener('input',function(){var q=i.value.trim().toLowerCase();document.querySelectorAll('#app-tbody tr[data-row]').forEach(function(r){r.style.display=!q||r.dataset.row.indexOf(q)!==-1?'':'none';});});}})();</script>");
+    b.push_str(APP_FILTER_SCRIPT);
 
     layout_html_with_gen("Telemetry X-Ray Index", "./", gen_id, &b)
 }
@@ -1151,9 +1221,10 @@ fn collect_json_files<T: DeserializeOwned>(dir: &Path) -> Result<Vec<T>> {
         for entry in fs::read_dir(&curr)? {
             let entry = entry?;
             let p = entry.path();
-            if p.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            } else if kind.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
                 let file = fs::File::open(&p)?;
                 let reader = std::io::BufReader::new(file);
                 out.push(serde_json::from_reader(reader)?);
@@ -2155,6 +2226,99 @@ pub fn publish_report(
         )?;
     }
     Ok(out_path)
+}
+
+/// Deletes all stored copies of one report identity so a legacy copy cannot resurface.
+pub(crate) fn delete_report_and_rebuild(
+    root: &Path,
+    slug: &str,
+    version: &str,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    let _lock = acquire_publish_lock(root, Some(cancel))?;
+    let root = root.canonicalize()?;
+    let reports_dir = root.join("data").join("reports");
+    match reports_dir.canonicalize() {
+        Ok(path) if path == reports_dir => {}
+        Ok(_) => bail!("Report directory must be inside the workspace"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+
+    // Legacy filenames can overlap the canonical path of a different report.
+    let mut matches = Vec::new();
+    let mut pending = vec![reports_dir.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() && path.canonicalize()? == path {
+                pending.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "json")
+                && path.canonicalize()? == path
+            {
+                let file = fs::File::open(&path)?;
+                let reader = std::io::BufReader::new(file);
+                if let Ok(report) = serde_json::from_reader::<_, TelemetryReport>(reader) {
+                    if report.app_slug == slug && report.version == version {
+                        matches.push(path);
+                    }
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Ok(false);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        bail!("Report deletion cancelled during shutdown");
+    }
+
+    // Stage the removal so a failed site build can restore the original files.
+    let site_dir = root.join("site");
+    let index_path = site_dir.join("index.html");
+    let previous_index = fs::read(&index_path).ok();
+    let mut staged = Vec::new();
+    let result = (|| -> Result<()> {
+        for path in matches {
+            let backup = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+            fs::rename(&path, &backup)?;
+            staged.push((path, backup));
+        }
+        build_static_site_locked(
+            &reports_dir,
+            &root.join("data").join("diffs"),
+            &site_dir,
+            &root.join("assets").join("icon.svg"),
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        // The final index rename can succeed before a durability flush reports an error.
+        if fs::read(&index_path).ok() == previous_index || !verify_published_site(&site_dir) {
+            let mut rollback = Ok(());
+            for (path, backup) in staged {
+                if let Err(restore_err) = fs::rename(&backup, &path) {
+                    rollback = Err(restore_err);
+                }
+            }
+            rollback.with_context(|| format!("Report restore failed after deletion failed: {err:#}"))?;
+            return Err(err);
+        }
+    }
+    let mut cleanup = Ok(());
+    for (path, backup) in staged {
+        if let Err(err) = fs::remove_file(backup)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| path.parent().map_or(Ok(()), sync_parent_dir))
+        {
+            cleanup = Err(err);
+        }
+    }
+    cleanup.context("Snapshot was unpublished but report cleanup failed")?;
+    Ok(true)
 }
 
 /// Atomically writes diff JSON + Markdown under the shared cross-process publish lock (monotonically

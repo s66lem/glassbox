@@ -6,8 +6,8 @@ use crate::classifier::disclosure::build_telemetry_report;
 use crate::decoder::payload::{decode_query_string, decode_request_body};
 use crate::diff::engine::diff_telemetry_reports;
 use crate::site::{
-    deduplicate_diffs, deduplicate_reports, publish_diff, publish_profile_diffs_and_site,
-    publish_report,
+    deduplicate_diffs, deduplicate_reports, delete_report_and_rebuild, publish_diff,
+    publish_profile_diffs_and_site, publish_report,
 };
 use crate::types::{
     CaptureManifest, CaptureRecord, TargetKind, TargetProfile, TargetScenarioSpec,
@@ -124,6 +124,8 @@ struct InspectedRecord {
     headers: BTreeMap<String, String>,
     decoded_query: Option<serde_json::Value>,
     decoded_body: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_body_base64: Option<String>,
     error: Option<String>,
 }
 
@@ -391,12 +393,12 @@ fn verify_token_header(req: &Request<Incoming>, state: &UiState) -> bool {
         .unwrap_or(false)
 }
 
-/// Strict CSRF + token validation on all mutating POST endpoints.
+/// Strict CSRF + token validation on API mutations.
 fn verify_mutation_auth(req: &Request<Incoming>, state: &UiState) -> bool {
     if !verify_host(req, state) || !verify_token_header(req, state) {
         return false;
     }
-    if let Some(fetch_site) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    if let Some(fetch_site) = req.headers().get("sec-fetch-site") {
         if fetch_site != "same-origin" {
             return false;
         }
@@ -440,9 +442,12 @@ fn collect_json<T: DeserializeOwned>(dir: &Path) -> Vec<T> {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            } else if kind.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
                 if let Ok(file) = File::open(&p) {
                     if let Ok(val) = serde_json::from_reader(BufReader::new(file)) {
                         out.push(val);
@@ -700,6 +705,8 @@ fn load_inspected_records(
             headers: rec.request_headers,
             decoded_query: q,
             decoded_body: dec.structured,
+            request_body_base64: (!raw_body.is_empty() && raw_body.len() == rec.request_body_bytes)
+                .then_some(rec.request_body_base64),
             error: rec.error,
         });
     }
@@ -952,15 +959,65 @@ async fn handle_http(
         }
     }
 
-    if method == Method::POST && path.starts_with("/api/") {
-        if !verify_mutation_auth(&req, &state) {
-            return Ok(text_resp(
-                StatusCode::FORBIDDEN,
-                "text/plain",
-                "Missing or invalid Glassbox session token or Origin",
-            ));
-        }
+    let delete_report_path = (method == Method::DELETE)
+        .then(|| path.strip_prefix("/api/reports/"))
+        .flatten();
+    if ((method == Method::POST && path.starts_with("/api/")) || delete_report_path.is_some())
+        && !verify_mutation_auth(&req, &state)
+    {
+        return Ok(text_resp(
+            StatusCode::FORBIDDEN,
+            "text/plain",
+            "Missing or invalid Glassbox session token or Origin",
+        ));
+    }
 
+    if let Some(rest) = delete_report_path {
+        let identity = rest.split_once('/').and_then(|(slug, version)| {
+            if slug.is_empty() || version.is_empty() || version.contains('/') {
+                return None;
+            }
+            // A prefix lets browsers send literal dot segments without URL normalization.
+            let (slug, version) = if req.uri().query() == Some("prefixed=1") {
+                (slug.strip_prefix('~')?, version.strip_prefix('~')?)
+            } else {
+                (slug, version)
+            };
+            Some((
+                percent_decode_segment(slug),
+                percent_decode_segment(version),
+            ))
+        });
+        let Some((slug, version)) = identity else {
+            return Ok(text_resp(
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                "Snapshot not found",
+            ));
+        };
+        let root = state.root.clone();
+        let cancel = Arc::clone(&state.shutting_down_flag);
+        let result = run_tracked_publish(&state, move || {
+            delete_report_and_rebuild(&root, &slug, &version, &cancel)
+        })
+        .await;
+        return Ok(match result {
+            Ok(true) => text_resp(StatusCode::NO_CONTENT, "text/plain", ""),
+            Ok(false) => text_resp(StatusCode::NOT_FOUND, "text/plain", "Snapshot not found"),
+            Err(_) if state.shutting_down_flag.load(Ordering::SeqCst) => text_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                "Glassbox is shutting down",
+            ),
+            Err(err) => text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                format!("Failed to delete snapshot: {err:#}"),
+            ),
+        });
+    }
+
+    if method == Method::POST && path.starts_with("/api/") {
         let body_bytes = match read_bounded_api_body(req.into_body()).await {
             Ok(b) => b,
             Err(StatusCode::PAYLOAD_TOO_LARGE) => {

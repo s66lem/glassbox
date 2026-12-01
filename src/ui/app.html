@@ -553,6 +553,17 @@
     .diff-add { color: #f87171; font-weight: 500; }
     .diff-rem { color: #4ade80; font-weight: 500; }
     .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    [hidden] { display: none !important; }
+    .filters { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    .filters input { width: min(280px, 100%); }
+    .grade-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+    .grade-filter {
+      border: 1px solid #27272a; background: #111114; color: var(--text-secondary);
+      border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer;
+    }
+    .grade-filter:hover, .grade-filter[aria-pressed="true"] { background: #27272a; color: var(--text); }
+    .filter-empty { margin-bottom: 12px; }
+    #btn-delete-confirm { color: #fca5a5; }
     .link { color: var(--text); text-decoration: underline; text-decoration-color: rgba(255,255,255,0.28); cursor: pointer; }
     .link:hover { text-decoration-color: var(--text); }
     .toast {
@@ -864,6 +875,21 @@
       return Array.from(map.values());
     }
 
+    function searchAttr(name, values) {
+      return `data-${name}="${esc(values.flat().join(" ").toLowerCase())}"`;
+    }
+
+    function reportSearchTerms(r, verdicts) {
+      const ns = r.normalSummary || {};
+      return [r.appName, r.appSlug, r.version, r.appKind, r.health, r.summary.telemetryStatus,
+        ns.privacyGrade, ns.gradeLabel, ns.caughtLine, ns.bottomLine, verdicts, r.tlsBlockedHosts,
+        ...r.domains.flatMap((d) => [d.host, d.vendor, d.category, plainCategory(d.category)])];
+    }
+
+    function appFilterAttrs(r, verdicts) {
+      return `${searchAttr("app-match", reportSearchTerms(r, verdicts.get(r.appSlug)))} data-grade="${esc(r.normalSummary?.privacyGrade)}"`;
+    }
+
     function bindActivate(el, fn) {
       if (!el) return;
       el.onclick = fn;
@@ -1117,31 +1143,63 @@
 
     function reportToMarkdown(r) {
       const ns = r.normalSummary || {};
+      const md = (value) => String(value ?? "").replace(/\s+/g, " ")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/[\\`*_{}\[\]()#|~!]/g, "\\$&");
       const scoreLine = typeof ns.privacyScore === "number"
-        ? `${ns.privacyScore}${ns.scoreProvisional ? "*" : ""}/100 (${ns.privacyGrade || ""})`
+        ? `${ns.privacyScore}/100${ns.privacyGrade ? ` (${md(ns.privacyGrade)})` : ""}${ns.scoreProvisional ? " (provisional)" : ""}`
         : "Withheld (incomplete or failed capture)";
       const lines = [
-        `# Glassbox: ${r.appName} v${r.version}`,
-        ``,
-        `- **Privacy Score:** ${scoreLine}`,
-        `- **Status:** ${ns.gradeLabel || r.summary.telemetryStatus}`,
-        `- **Summary:** ${ns.caughtLine || ""}`,
-        `- **Health:** ${r.health} · **Requests:** ${r.summary.totalRequests} · **Domains:** ${r.summary.uniqueDomains} · **Fields:** ${r.summary.uniqueFields}`,
+        `# Glassbox: ${md(r.appName)} v${md(r.version)}`,
+        ``, `**Privacy score:** ${scoreLine}`,
+        ``, md(ns.caughtLine || ns.gradeLabel || r.summary.telemetryStatus),
+        ``, md(ns.bottomLine),
         ``
       ];
       if ((r.tlsBlockedHosts || []).length) {
-        lines.push(`## Blocked TLS Hosts`, ...r.tlsBlockedHosts.map((h) => `- \`${h}\``), ``);
+        lines.push(`## Blocked TLS hosts`, ...r.tlsBlockedHosts.map((h) => `- ${md(h)}`), ``);
       }
-      if (r.disclosures.length) {
-        lines.push(`## Disclosures`, ...r.disclosures.map((d) => `- **${d.host}** (${d.vendor}): ${d.summary}`), ``);
+      lines.push(`## Domains (${r.domains.length})`);
+      const disclosures = new Map(r.disclosures.map((d) => [d.host, d]));
+      for (const d of r.domains) {
+        const disclosure = disclosures.get(d.host);
+        lines.push(`- **${md(d.host)}** (${md(d.vendor)}, ${md(plainCategory(d.category))}): ${md(disclosure?.plainSummary || disclosure?.summary || d.purpose)}`);
       }
-      if (r.fields.length) {
-        lines.push(`## Fields`, `| Path | Category | Source | Sample |`, `| --- | --- | --- | --- |`);
-        for (const f of r.fields) {
-          lines.push(`| \`${f.path}\` | \`${f.category}\` | ${f.source} | \`${(f.sampleValues?.[0] || "").replace(/\|/g, "\\|")}\` |`);
-        }
-      }
+      lines.push(``, `## Decoded fields (${r.fields.length})`);
+      for (const f of r.fields) lines.push(`- **${md(f.path)}** (${md(f.category)}): ${md(f.reason)}`);
       return lines.join("\n") + "\n";
+    }
+
+    function exportReportJson(report) {
+      const file = new Blob([JSON.stringify(report, null, 2) + "\n"], { type: "application/json" });
+      const href = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = `${report.appSlug}-${report.version}`.replace(/[^a-z0-9._-]/gi, "_").slice(0, 150) + ".json";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    }
+
+    function requestToCurl(rec) {
+      // Single-quoted POSIX shell arguments keep captured values literal.
+      const quote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
+      const secret = /^(authorization|proxy-authorization|cookie|x-api-key)$/i;
+      const framing = /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i;
+      const args = ["curl -q --globoff --proto '=http,https'", `--request ${quote(rec.method)}`];
+      for (const [name, value] of Object.entries(rec.headers || {})) {
+        if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || framing.test(name) || /[\r\n\0]/.test(value)) continue;
+        const header = secret.test(name) ? `${name}: <REDACTED>` : value ? `${name}: ${value}` : `${name};`;
+        args.push(`--header ${quote(header)}`);
+      }
+      if (rec.requestBodyBase64) args.push("--data-binary @-");
+      args.push(`--url ${quote(rec.url)}`);
+      const command = args.join(" ");
+      if (rec.requestBodyBase64) {
+        return `printf '%s' ${quote(rec.requestBodyBase64)} | base64 -d | ${command}`;
+      }
+      return rec.requestBytes > 0 ? `# Request body unavailable in the capture\n${command}` : command;
     }
 
     function diffToMarkdown(d) {
@@ -1209,11 +1267,14 @@
         : state.drawerRecords;
       const body = loading
         ? `<div class="callout"><div class="callout-body">Decoding captured packets...</div></div>`
-        : (filtered.length ? filtered.map((rec) => `
+        : (filtered.length ? filtered.map((rec, i) => `
           <div class="callout" style="margin-bottom:12px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <code style="color:var(--text);font-weight:600;">${esc(rec.method)} ${esc(rec.host)}${esc(rec.path)}</code>
-              <span class="tag ${rec.error ? "tag-concerning" : "tag-info"}">${rec.error ? "error" : (rec.status || "ok")}</span>
+              <div class="actions">
+                <span class="tag ${rec.error ? "tag-concerning" : "tag-info"}">${rec.error ? "error" : (rec.status || "ok")}</span>
+                <button type="button" class="btn-secondary" data-copy-curl="${i}" title="Copy a POSIX shell command with sensitive headers redacted">Copy curl</button>
+              </div>
             </div>
             <div class="sub mono" style="font-size:11.5px;margin-top:6px;">
               ${esc(rec.scenario)} · ${esc(rec.process)} · ${esc(rec.format)} (${esc((rec.encodings||[]).join(", "))}) · ${fmtBytes(rec.requestBytes)} · ${rec.durationMs} ms
@@ -1234,6 +1295,9 @@
       </div></div>`;
       const closeBtn = document.getElementById("drawer-close");
       closeBtn.onclick = closeDrawer;
+      host.querySelectorAll("[data-copy-curl]").forEach((button) => {
+        button.onclick = () => copyText(requestToCurl(filtered[Number(button.dataset.copyCurl)]), "curl");
+      });
       document.getElementById("drawer-bg").onclick = (e) => { if (e.target.id === "drawer-bg") closeDrawer(); };
       const clr = document.getElementById("drawer-clear");
       if (clr) bindActivate(clr, () => { state.drawerFilter = ""; renderDrawer(false, false); });
@@ -1246,12 +1310,19 @@
     function renderOverview() {
       const groups = groupedApps();
       const totalFields = state.reports.reduce((s, r) => s + r.summary.uniqueFields, 0);
+      const verdicts = new Map();
+      for (const d of state.diffs) {
+        for (const slug of new Set([d.appSlug, diffFromSlug(d)])) {
+          if (!verdicts.has(slug)) verdicts.set(slug, []);
+          verdicts.get(slug).push(d.verdict, d.verdict.replace(/_/g, " "), plainVerdict(d.verdict));
+        }
+      }
 
       // Plain view: ONE clean row per app (latest version + version count), zero duplicate card walls!
       const plainApps = groups.length ? groups.map((g) => {
         const latest = g.versions[0];
         const ns = latest.normalSummary || {};
-        return `<div class="list-row clickable" tabindex="0" role="link" data-open-report="${reportDataAttr(g.slug, latest.version)}">
+        return `<div class="list-row clickable" tabindex="0" role="link" data-open-report="${reportDataAttr(g.slug, latest.version)}" ${appFilterAttrs(latest, verdicts)}>
           <div style="min-width:0;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span class="dot ${levelDot(ns.gradeLevel)}"></span>
@@ -1284,7 +1355,7 @@
         </div>`).join("") : `<div class="list-row"><div class="row-desc">No version comparisons yet.</div></div>`;
 
       const techRows = state.reports.length ? state.reports.map((r) => `
-        <tr class="clickable-row" tabindex="0" role="link" data-open-report="${reportDataAttr(r.appSlug, r.version)}" data-row="${esc(`${r.appName} ${r.appSlug} ${r.version} ${r.appKind} ${r.summary.telemetryStatus}`).toLowerCase()}">
+        <tr class="clickable-row" tabindex="0" role="link" data-open-report="${reportDataAttr(r.appSlug, r.version)}" ${appFilterAttrs(r, verdicts)}>
           <td><strong>${esc(r.appName)}</strong> <span class="mono" style="color:var(--text-muted);">v${esc(r.version)}</span></td>
           <td class="num">${scorePillHtml(r.normalSummary, false)}</td>
           <td style="color:var(--text-secondary);">${esc(r.appKind)}</td>
@@ -1303,13 +1374,20 @@
             <p class="sub view-tech">Clean-room HTTPS MITM index across ${groups.length} app(s) and ${state.reports.length} snapshot(s).</p>
           </div>
           <div class="actions">
-            <input type="search" id="app-search" class="view-tech" placeholder="Filter snapshots... (/)" style="width:210px;">
             <button class="btn-primary" id="cta-audit">+ Check app</button>
+          </div>
+        </div>
+
+        <div class="filters">
+          <input type="search" id="app-search" placeholder="Filter apps, domains, verdicts..." aria-label="Filter apps, domains, and verdicts" aria-keyshortcuts="/">
+          <div class="grade-filters" role="group" aria-label="Privacy grade">
+            ${["All", "A", "B", "C", "D", "F"].map((grade) => `<button type="button" class="grade-filter" data-filter-grade="${grade === "All" ? "" : grade}" aria-pressed="${grade === "All"}">${grade}</button>`).join("")}
           </div>
         </div>
 
         <div class="view-normal">
           <div class="sec-head" style="margin-top:0;"><span>Apps (${groups.length})</span></div>
+          <p class="sub filter-empty" data-app-empty role="status" hidden>No apps match these filters.</p>
           <div class="panel">${plainApps}</div>
 
           <div class="sec-head"><span>Recent Version Changes</span></div>
@@ -1325,6 +1403,7 @@
           </div>
 
           <div class="sec-head"><span>Snapshots</span></div>
+          <p class="sub filter-empty" data-app-empty role="status" hidden>No snapshots match these filters.</p>
           <div class="panel table-wrap">
             <table>
               <thead><tr><th>Application</th><th class="num">Score</th><th>Kind</th><th>Health</th><th>Telemetry</th><th class="num">Domains (Tel)</th><th class="num">Fields</th><th class="num">Traffic</th></tr></thead>
@@ -1378,7 +1457,7 @@
         <button class="ver-tab ${v.version === r.version ? "active" : ""}" data-open-report="${reportDataAttr(v.appSlug, v.version)}">v${esc(v.version)}</button>`).join("")}</div>` : "";
 
       const normalWho = r.disclosures.length ? r.disclosures.map((d) => `
-        <div class="list-row">
+        <div class="list-row" ${searchAttr("report-match", [d.host, d.vendor, d.category, plainCategory(d.category), d.fields, d.summary, d.plainSummary])}>
           <div>
             <div class="row-title">${esc(d.vendor)}</div>
             <div class="row-desc">${esc(d.plainSummary || d.summary)}</div>
@@ -1441,8 +1520,22 @@
           <td class="num">${sc.durationMs} ms</td>
         </tr>`).join("");
 
+      const domainCategories = new Map(r.domains.map((d) => [d.host, [d.category, plainCategory(d.category)]]));
+      const domainPaths = new Map();
+      for (const ep of r.endpoints) {
+        if (!domainPaths.has(ep.host)) domainPaths.set(ep.host, []);
+        domainPaths.get(ep.host).push(ep.path);
+      }
+      const domainRows = r.domains.length ? r.domains.map((d) => `
+        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc(d.host)}" ${searchAttr("report-match", [d.host, d.vendor, d.category, plainCategory(d.category), d.purpose, domainPaths.get(d.host)])}>
+          <td><code>${esc(d.host)}</code></td>
+          <td>${esc(d.vendor)}</td>
+          <td>${esc(d.category)}</td>
+          <td class="num">${d.requests}</td>
+        </tr>`).join("") : `<tr><td colspan="4" class="sub">None</td></tr>`;
+
       const epRows = r.endpoints.length ? r.endpoints.map((ep) => `
-        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc(ep.key)}">
+        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc(ep.key)}" ${searchAttr("report-match", [ep.key, ep.host, ep.path, ep.processes, domainCategories.get(ep.host)])}>
           <td><code>${esc(ep.key)}</code></td>
           <td><code>${esc((ep.formats||[]).join(", "))} (${esc((ep.encodings||[]).join(", "))})</code></td>
           <td><code>${esc((ep.processes||[]).join(", "))}</code></td>
@@ -1450,7 +1543,7 @@
         </tr>`).join("") : `<tr><td colspan="4" style="color:var(--text-muted);">None</td></tr>`;
 
       const fieldRows = r.fields.length ? r.fields.map((f) => `
-        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc((f.hosts||[])[0] || "")}" data-field="${esc(`${f.path} ${f.category} ${(f.hosts||[]).join(" ")}`).toLowerCase()}">
+        <tr class="clickable-row" tabindex="0" role="button" data-inspect-filter="${esc((f.hosts||[])[0] || "")}" ${searchAttr("report-match", [f.path, f.category, f.hosts, f.endpoints, f.source, f.reason])}>
           <td><code>${esc(f.path)}</code><div style="color:var(--text-muted);font-size:11.5px;">${esc(f.reason)}</div></td>
           <td><span class="tag ${catTag(f.category)}">${esc(f.category)}</span></td>
           <td><code>${esc(f.source)}</code></td>
@@ -1474,10 +1567,16 @@
             </div>
             ${verTabs}
           </div>
-          <div class="actions view-tech">
-            <button class="btn-secondary" id="btn-inspect-all">Raw Packets</button>
-            <button class="btn-secondary" id="btn-copy-md">Copy MD</button>
-            <button class="btn-secondary" id="btn-copy-json">Copy JSON</button>
+          <div class="actions">
+            <button type="button" class="btn-secondary view-tech" id="btn-inspect-all">Raw Packets</button>
+            <button type="button" class="btn-secondary" id="btn-copy-md">Copy Markdown</button>
+            <button type="button" class="btn-secondary" id="btn-export-json">Export JSON</button>
+            <button type="button" class="btn-secondary" id="btn-delete">Delete</button>
+            <div class="actions" id="delete-confirmation" role="group" aria-label="Delete this snapshot?" hidden>
+              <span class="sub">Delete?</span>
+              <button type="button" class="btn-secondary" id="btn-delete-confirm" aria-label="Confirm snapshot deletion">Confirm</button>
+              <button type="button" class="btn-secondary" id="btn-delete-cancel">Cancel</button>
+            </div>
           </div>
         </div>
 
@@ -1489,8 +1588,12 @@
             ${scoreReasonsHtml}
           </div>
 
-          <div class="sec-head"><span>Who It Contacted</span></div>
-          <div class="panel">${normalWho}</div>
+          <div class="sec-head"><span>Who It Contacted</span>
+            <input type="search" id="disclosure-search" placeholder="Filter disclosures..." aria-label="Filter disclosures" aria-keyshortcuts="/">
+          </div>
+          <div class="panel" data-report-section>${normalWho}
+            <div class="list-row sub" data-report-empty role="status" hidden>No disclosures match.</div>
+          </div>
 
           <div class="sec-head"><span>Data Breakdown</span></div>
           <div class="panel">${normalChecklist}</div>
@@ -1510,22 +1613,29 @@
             <div class="metric-cell"><div class="metric-label">Decoded Fields</div><div class="metric-val">${r.summary.uniqueFields}</div></div>
           </div>
 
-          <div class="sec-head"><span>Endpoints &amp; Process Attribution</span><span style="text-transform:none;font-weight:400;">Click a row to inspect raw payload</span></div>
-          <div class="panel table-wrap">
+          <div class="sec-head"><span>Domains</span>
+            <input type="search" id="field-search" placeholder="Filter by path, host, or category..." aria-label="Filter domains, endpoints, and fields" aria-keyshortcuts="/" style="width:min(260px,100%);">
+          </div>
+          <div class="panel table-wrap" data-report-section>
             <table>
-              <thead><tr><th>Endpoint</th><th>Format / Encoding</th><th>Process</th><th class="num">Reqs</th></tr></thead>
-              <tbody>${epRows}</tbody>
+              <thead><tr><th>Host</th><th>Vendor</th><th>Category</th><th class="num">Reqs</th></tr></thead>
+              <tbody>${domainRows}<tr data-report-empty hidden><td class="sub" colspan="4">No domains match.</td></tr></tbody>
             </table>
           </div>
 
-          <div class="sec-head">
-            <span>Normalized Fields (${r.fields.length})</span>
-            <input type="search" id="field-search" placeholder="Filter fields... (/)" style="width:220px;padding:4px 9px;font-size:12px;">
+          <div class="sec-head"><span>Endpoints &amp; Process Attribution</span><span style="text-transform:none;font-weight:400;">Click a row to inspect raw payload</span></div>
+          <div class="panel table-wrap" data-report-section>
+            <table>
+              <thead><tr><th>Endpoint</th><th>Format / Encoding</th><th>Process</th><th class="num">Reqs</th></tr></thead>
+              <tbody>${epRows}<tr data-report-empty hidden><td class="sub" colspan="4">No endpoints match.</td></tr></tbody>
+            </table>
           </div>
-          <div class="panel table-wrap">
+
+          <div class="sec-head"><span>Normalized Fields (${r.fields.length})</span></div>
+          <div class="panel table-wrap" data-report-section>
             <table>
               <thead><tr><th>Field Path</th><th>Category</th><th>Source</th><th class="num">Entropy</th><th>Clean-Room Sample</th></tr></thead>
-              <tbody id="field-tbody">${fieldRows}</tbody>
+              <tbody>${fieldRows}<tr data-report-empty hidden><td class="sub" colspan="5">No fields match.</td></tr></tbody>
             </table>
           </div>
 
@@ -1757,6 +1867,51 @@
       }
     }
 
+    function filterRows(rows, key, query, grade = "") {
+      const terms = query.trim().toLowerCase().split(/\s+/);
+      let matches = 0;
+      rows.forEach((row) => {
+        row.hidden = (grade && row.dataset.grade !== grade) || !terms.every((term) => row.dataset[key].includes(term));
+        if (!row.hidden) matches++;
+      });
+      return matches;
+    }
+
+    function bindReportDeletion(route) {
+      const button = document.getElementById("btn-delete");
+      const group = document.getElementById("delete-confirmation");
+      const confirm = document.getElementById("btn-delete-confirm");
+      const cancel = document.getElementById("btn-delete-cancel");
+      const toggle = (open) => {
+        button.hidden = open;
+        group.hidden = !open;
+        (open ? cancel : button).focus();
+      };
+      button.onclick = () => toggle(true);
+      cancel.onclick = () => toggle(false);
+      confirm.onclick = async () => {
+        confirm.disabled = cancel.disabled = true;
+        const segment = (id) => `~${encodeURIComponent(id)}`;
+        try {
+          const res = await fetch(`/api/reports/${segment(route.slug)}/${segment(route.version)}?prefixed=1`, {
+            method: "DELETE", headers: { "X-Glassbox-Token": TOKEN },
+          });
+          if (!res.ok) throw new Error(await res.text());
+          state.reports = state.reports.filter((r) => r.appSlug !== route.slug || r.version !== route.version);
+          const current = parseHash();
+          if (current.page === "report" && current.slug === route.slug && current.version === route.version) {
+            history.replaceState(null, "", "#/overview");
+          }
+          await loadState();
+          showToast("Snapshot deleted");
+        } catch (err) {
+          confirm.disabled = cancel.disabled = false;
+          if (cancel.isConnected) cancel.focus();
+          showError(err.message);
+        }
+      };
+    }
+
     function bindPageEvents(route) {
       const cta = document.getElementById("cta-audit");
       if (cta) cta.onclick = () => go("#/audit");
@@ -1787,8 +1942,9 @@
         });
         const mdBtn = document.getElementById("btn-copy-md");
         if (mdBtn && rep) mdBtn.onclick = () => copyText(reportToMarkdown(rep), "Markdown");
-        const jsBtn = document.getElementById("btn-copy-json");
-        if (jsBtn && rep) jsBtn.onclick = () => copyText(JSON.stringify(rep, null, 2), "JSON");
+        const jsBtn = document.getElementById("btn-export-json");
+        if (jsBtn && rep) jsBtn.onclick = () => exportReportJson(rep);
+        if (rep) bindReportDeletion(route);
       }
 
       if (route.page === "diff") {
@@ -1801,21 +1957,42 @@
 
       const appSearch = document.getElementById("app-search");
       if (appSearch) {
-        appSearch.oninput = () => {
-          const q = appSearch.value.trim().toLowerCase();
-          document.querySelectorAll("#app-tbody tr[data-row]").forEach((row) => {
-            row.style.display = !q || row.dataset.row.includes(q) ? "" : "none";
+        const grades = document.querySelectorAll("[data-filter-grade]");
+        const sections = Array.from(document.querySelectorAll("[data-app-empty]"), (empty) => ({
+          empty, rows: empty.closest(".view-normal, .view-tech").querySelectorAll("[data-app-match]"),
+        }));
+        let grade = "";
+        const filter = () => {
+          sections.forEach(({ empty, rows }) => {
+            const matches = filterRows(rows, "appMatch", appSearch.value, grade);
+            empty.hidden = !rows.length || matches > 0;
           });
         };
+        appSearch.oninput = filter;
+        grades.forEach((button) => {
+          button.onclick = () => {
+            grade = button.dataset.filterGrade;
+            grades.forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
+            filter();
+          };
+        });
+        filter();
       }
       const fieldSearch = document.getElementById("field-search");
-      if (fieldSearch) {
-        fieldSearch.oninput = () => {
-          const q = fieldSearch.value.trim().toLowerCase();
-          document.querySelectorAll("#field-tbody tr[data-field]").forEach((row) => {
-            row.style.display = !q || row.dataset.field.includes(q) ? "" : "none";
+      const disclosureSearch = document.getElementById("disclosure-search");
+      if (fieldSearch && disclosureSearch) {
+        const sections = Array.from(document.querySelectorAll("[data-report-section]"), (section) => ({
+          empty: section.querySelector("[data-report-empty]"), rows: section.querySelectorAll("[data-report-match]"),
+        }));
+        const filter = (query) => {
+          fieldSearch.value = disclosureSearch.value = query;
+          sections.forEach(({ empty, rows }) => {
+            const matches = filterRows(rows, "reportMatch", query);
+            empty.hidden = !rows.length || matches > 0;
           });
         };
+        fieldSearch.oninput = disclosureSearch.oninput = (event) => filter(event.target.value);
+        filter(fieldSearch.value);
       }
 
       const browseBtn = document.getElementById("btn-browse");
@@ -1940,6 +2117,9 @@
       }
       if (e.key === "Escape") {
         if (state.drawerOpen) closeDrawer();
+        else if (document.getElementById("delete-confirmation")?.hidden === false) {
+          document.getElementById("btn-delete-cancel").click();
+        }
         else if (parseHash().page !== "overview") go("#/overview");
         return;
       }
@@ -1949,7 +2129,8 @@
       } else if (e.key === "n" || e.key === "N") {
         go("#/audit");
       } else if (e.key === "/") {
-        const s = document.getElementById("field-search") || document.getElementById("app-search");
+        const reportSearchId = document.documentElement.dataset.view === "tech" ? "field-search" : "disclosure-search";
+        const s = document.getElementById(reportSearchId) || document.getElementById("app-search");
         if (s) { e.preventDefault(); s.focus(); }
       }
     });
