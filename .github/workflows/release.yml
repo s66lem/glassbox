@@ -79,6 +79,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\glassbox.exe" $stage
           Copy-Item "target\${{ matrix.target }}\release\glassbox-gui.exe" $stage
+          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" $stage }
           Copy-Item -Recurse profiles $stage
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Compress-Archive -Path $stage -DestinationPath "artifacts\glassbox-${{ matrix.target }}.zip" -Force

@@ -1056,3 +1056,38 @@ pub fn build_telemetry_report(
         fields,
     }
 }
+
+/// Enforces a minimum privacy score threshold (0..=100) for CI privacy gating.
+/// Fails closed if the score was withheld (failed or uninspectable capture) or falls below `min_score`.
+pub fn enforce_min_score(report: &TelemetryReport, min_score: u8) -> anyhow::Result<()> {
+    let ns = &report.normal_summary;
+    match ns.privacy_score {
+        None => {
+            let reason = ns
+                .score_breakdown
+                .first()
+                .map(String::as_str)
+                .unwrap_or("capture did not produce an inspectable privacy score");
+            anyhow::bail!(
+                "Privacy score gate failed for {} v{}: score withheld ({reason}); required >= {min_score}/100",
+                report.app_name,
+                report.version
+            );
+        }
+        Some(score) if score < min_score => {
+            let star = if ns.score_provisional { "*" } else { "" };
+            let reasons = if ns.score_breakdown.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", ns.score_breakdown.join("; "))
+            };
+            anyhow::bail!(
+                "Privacy score gate failed for {} v{}: got {score}{star}/100 ({}) < required {min_score}/100{reasons}",
+                report.app_name,
+                report.version,
+                ns.privacy_grade
+            );
+        }
+        Some(_) => Ok(()),
+    }
+}

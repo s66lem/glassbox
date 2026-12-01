@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 default-run = "glassbox"
 description = "Clean-room runtime telemetry X-Ray and version-to-version privacy diff index"
+license = "MIT"
+repository = "https://github.com/s66lem/glassbox"
+homepage = "https://s66lem.github.io/glassbox/"
+keywords = ["privacy", "telemetry", "mitm", "security", "cli"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [features]
 default = ["gui"]

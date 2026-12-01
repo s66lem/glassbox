@@ -59,7 +59,7 @@ function Add-UserPath([string]$Dir) {
     }
 }
 
-function Create-StartMenuShortcut([string]$ExePath) {
+function Create-StartMenuShortcut([string]$ExePath, [string]$IconPath) {
     $startMenu = [Environment]::GetFolderPath("Programs")
     if (-not $startMenu) { return }
     $shortcutPath = Join-Path $startMenu "Glassbox.lnk"
@@ -68,6 +68,9 @@ function Create-StartMenuShortcut([string]$ExePath) {
     $sc.TargetPath = $ExePath
     $sc.WorkingDirectory = Split-Path -Parent $ExePath
     $sc.Description = "Glassbox telemetry X-Ray and privacy diff index"
+    if ($IconPath -and (Test-Path -LiteralPath $IconPath)) {
+        $sc.IconLocation = "$IconPath,0"
+    }
     $sc.Save()
     Write-Host "[glassbox] Created Start Menu shortcut: $shortcutPath"
 }
@@ -93,6 +96,10 @@ if ($Local) {
 
     Copy-Item -LiteralPath $cliSrc -Destination (Join-Path $InstallDir "glassbox.exe") -Force
     Copy-Item -LiteralPath $guiSrc -Destination (Join-Path $InstallDir "glassbox-gui.exe") -Force
+    $icoSrc = Join-Path $repoRoot "assets\icon.ico"
+    if (Test-Path -LiteralPath $icoSrc) {
+        Copy-Item -LiteralPath $icoSrc -Destination (Join-Path $InstallDir "icon.ico") -Force
+    }
     Seed-Profiles (Join-Path $repoRoot "profiles") $DataDir
 } else {
     if (-not $Repo) {
@@ -134,6 +141,10 @@ if ($Local) {
 
         Copy-Item -LiteralPath (Join-Path $inner "glassbox.exe") -Destination (Join-Path $InstallDir "glassbox.exe") -Force
         Copy-Item -LiteralPath (Join-Path $inner "glassbox-gui.exe") -Destination (Join-Path $InstallDir "glassbox-gui.exe") -Force
+        $icoSrc = Join-Path $inner "icon.ico"
+        if (Test-Path -LiteralPath $icoSrc) {
+            Copy-Item -LiteralPath $icoSrc -Destination (Join-Path $InstallDir "icon.ico") -Force
+        }
         Seed-Profiles (Join-Path $inner "profiles") $DataDir
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -144,7 +155,7 @@ if (-not $NoPath) {
     Add-UserPath $InstallDir
 }
 if (-not $NoShortcut) {
-    Create-StartMenuShortcut (Join-Path $InstallDir "glassbox-gui.exe")
+    Create-StartMenuShortcut (Join-Path $InstallDir "glassbox-gui.exe") (Join-Path $InstallDir "icon.ico")
 }
 
 Write-Host ""

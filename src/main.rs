@@ -1,14 +1,17 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use glassbox::capture::harness::{run_clean_room_capture, safe_path_segment};
-use glassbox::classifier::disclosure::build_telemetry_report;
+use glassbox::classifier::disclosure::{build_telemetry_report, enforce_min_score};
 use glassbox::diff::engine::diff_telemetry_reports;
-use glassbox::site::{build_static_site, publish_diff, publish_report};
+use glassbox::site::{
+    build_static_site, load_deduplicated_reports, publish_diff, publish_report,
+};
 use glassbox::types::{
-    CaptureManifest, CaptureRecord, RunHealth, TargetKind, TargetProfile, TargetScenarioSpec,
-    TargetVersionSpec, TelemetryReport,
+    CaptureManifest, CaptureRecord, DiffVerdict, RunHealth, TargetKind, TargetProfile,
+    TargetScenarioSpec, TargetVersionSpec, TelemetryReport,
 };
 use glassbox::ui::{open_in_browser, start_ui_server};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -53,9 +56,18 @@ enum Commands {
         /// Hold a GUI/Electron app open for this many milliseconds, then terminate cleanly
         #[arg(long)]
         hold_ms: Option<u64>,
+        /// Fail with non-zero exit code if privacy score is withheld or below this threshold (0..=100)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        min_score: Option<u8>,
         /// Command and arguments to run inside the clean-room sandbox (pass after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+    /// List audited app snapshots and privacy scores in the workspace
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Run clean-room capture, payload decode, version diff, and static site build for a profile
     RunProfile { profile: PathBuf },
@@ -95,8 +107,20 @@ fn display_out_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+fn format_score_compact(report: &TelemetryReport) -> String {
+    let ns = &report.normal_summary;
+    match ns.privacy_score {
+        Some(score) => {
+            let star = if ns.score_provisional { "*" } else { "" };
+            format!("{score}{star}/100 ({})", ns.privacy_grade)
+        }
+        None => "— (withheld)".to_string(),
+    }
+}
+
 fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
     let out_path = publish_report(root, report, false, None)?;
+    let ns = &report.normal_summary;
 
     println!(
         "[decode] {} v{} [health={}]: {} reqs, {} domains ({} telemetry), {} fields -> {}",
@@ -109,9 +133,18 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
         report.summary.unique_fields,
         display_out_path(&out_path)
     );
+    if ns.score_breakdown.is_empty() {
+        println!("  Privacy Score: {}", format_score_compact(report));
+    } else {
+        println!(
+            "  Privacy Score: {} — {}",
+            format_score_compact(report),
+            ns.score_breakdown.join("; ")
+        );
+    }
     println!(
         "  Plain English [{}]: {}",
-        report.normal_summary.grade_label, report.normal_summary.bottom_line
+        ns.grade_label, ns.bottom_line
     );
     if report.health != RunHealth::Ok {
         for note in &report.health_notes {
@@ -135,7 +168,104 @@ fn save_diff(root: &Path, from_report: &TelemetryReport, to_report: &TelemetryRe
         diff.fields.removed.len(),
         display_out_path(&md_path)
     );
+    if diff.verdict != DiffVerdict::Inconclusive {
+        if let (Some(fs), Some(ts), Some(delta)) = (diff.from_score, diff.to_score, diff.score_delta)
+        {
+            let sign = if delta > 0 { "+" } else { "" };
+            println!("  Privacy Score: {fs}/100 -> {ts}/100 ({sign}{delta})");
+        }
+    }
     println!("  Plain English: {}", diff.plain_headline);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListRow<'a> {
+    app_slug: &'a str,
+    app_name: &'a str,
+    version: &'a str,
+    privacy_score: Option<u8>,
+    privacy_grade: &'a str,
+    score_provisional: bool,
+    health: &'a str,
+    verdict: &'a str,
+    requests: usize,
+    domains: usize,
+    telemetry_domains: usize,
+}
+
+fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
+    let reports = load_deduplicated_reports(&root.join("data").join("reports"))?;
+    if as_json {
+        let rows: Vec<ListRow<'_>> = reports
+            .iter()
+            .map(|r| ListRow {
+                app_slug: &r.app_slug,
+                app_name: &r.app_name,
+                version: &r.version,
+                privacy_score: r.normal_summary.privacy_score,
+                privacy_grade: &r.normal_summary.privacy_grade,
+                score_provisional: r.normal_summary.score_provisional,
+                health: r.health.as_str(),
+                verdict: &r.normal_summary.grade_label,
+                requests: r.summary.total_requests,
+                domains: r.summary.unique_domains,
+                telemetry_domains: r.summary.telemetry_domains,
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
+    if reports.is_empty() {
+        println!(
+            "No reports found in {}. Run `glassbox audit -- <cmd>` to audit an app.",
+            root.join("data").join("reports").display()
+        );
+        return Ok(());
+    }
+
+    let app_w = reports
+        .iter()
+        .map(|r| r.app_name.len())
+        .max()
+        .unwrap_or(3)
+        .max(3);
+    let ver_w = reports
+        .iter()
+        .map(|r| r.version.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let score_w = 13usize;
+    let health_w = 8usize;
+
+    println!(
+        "{:<app_w$}  {:<ver_w$}  {:<score_w$}  {:<health_w$}  {:>7}  VERDICT",
+        "APP", "VERSION", "SCORE", "HEALTH", "DOMAINS"
+    );
+    println!(
+        "{}  {}  {}  {}  {}  {}",
+        "-".repeat(app_w),
+        "-".repeat(ver_w),
+        "-".repeat(score_w),
+        "-".repeat(health_w),
+        "-".repeat(7),
+        "-".repeat(24)
+    );
+    for r in &reports {
+        let score_str = format_score_compact(r);
+        println!(
+            "{:<app_w$}  {:<ver_w$}  {:<score_w$}  {:<health_w$}  {:>7}  {}",
+            r.app_name,
+            r.version,
+            score_str,
+            r.health.as_str(),
+            r.summary.unique_domains,
+            r.normal_summary.grade_label
+        );
+    }
     Ok(())
 }
 
@@ -173,6 +303,7 @@ async fn main() -> Result<()> {
             ver,
             electron,
             hold_ms,
+            min_score,
             cmd,
         } => {
             if cmd.is_empty() {
@@ -230,6 +361,12 @@ async fn main() -> Result<()> {
             let report = build_telemetry_report(&cap.manifest, &cap.records);
             save_report(&root, &report)?;
             cmd_build_site(&root)?;
+            if let Some(threshold) = min_score {
+                enforce_min_score(&report, threshold)?;
+            }
+        }
+        Commands::List { json } => {
+            cmd_list(&root, json)?;
         }
         Commands::RunProfile { profile } => {
             let spec: TargetProfile = serde_json::from_str(

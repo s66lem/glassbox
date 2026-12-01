@@ -20,7 +20,8 @@ All subcommands accept `--data-dir <DIR>` (or `GLASSBOX_HOME`) to override the w
 | Command | Behavior & Defaults |
 | --- | --- |
 | `glassbox ui [--port 4173] [--no-open]` | Starts the loopback web UI on `127.0.0.1`, prints the launch URL containing the `#token=` session fragment, and opens the system browser unless `--no-open` is passed. `--port 0` selects a free OS port. |
-| `glassbox audit [--name NAME] [--ver LABEL] [--electron] [--hold-ms MS] -- <CMD> [ARGS...]` | Captures a local command, decodes it into `data/reports/`, and rebuilds `site/`. Defaults `--name` to the executable file stem, `--ver` to `local`, and timeout to `30s` when `--hold-ms` is omitted. `--hold-ms` is capped at `300000` ms (5 min); at expiry, the contained process tree is forcibly terminated. |
+| `glassbox audit [--name NAME] [--ver LABEL] [--electron] [--hold-ms MS] [--min-score 0..100] -- <CMD> [ARGS...]` | Captures a local command, decodes it into `data/reports/`, and rebuilds `site/`. Defaults `--name` to the executable file stem, `--ver` to `local`, and timeout to `30s` when `--hold-ms` is omitted. `--hold-ms` is capped at `300000` ms (5 min); at expiry, the contained process tree is forcibly terminated. If `--min-score` is set, exits non-zero when the score is withheld or below the threshold (after saving the report). |
+| `glassbox list [--json]` | Prints all deduplicated reports and privacy scores in `data/reports/` as a formatted table (or machine-readable JSON with `--json`). |
 | `glassbox run-profile <PROFILE.json>` | Captures each version in the profile, decodes reports, diffs adjacent pairs, and rebuilds `site/`. |
 | `glassbox decode <MANIFEST.json>` | Decodes a manifest at any path by taking the basename of its `recordsFile` and resolving it beside the manifest (bundled captures live under `data/captures/<slug>/<version>/manifest.json`). |
 | `glassbox diff <FROM.json> <TO.json>` | Computes JSON and Markdown diffs in `data/diffs/` from two `TelemetryReport` files. |
@@ -33,6 +34,7 @@ Excerpt from `glassbox audit -- node -v` (starting from the bundled 6 reports an
 ```text
 === Auditing node vlocal ===
 [decode] node vlocal [health=ok]: 0 reqs, 0 domains (0 telemetry), 0 fields -> data/reports/node/local.json
+  Privacy Score: 100/100 (A) — No outbound network activity detected
   Plain English [Quiet]: node did not contact any external servers during clean-room testing.
 [site] Wrote 11 static HTML page(s) (Normal + Technical views) -> site/index.html
 ```

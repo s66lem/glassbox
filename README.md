@@ -4,11 +4,13 @@
   <p>Clean-room HTTP/HTTPS telemetry auditor, 0–100 privacy scorer, and version diff index for CLI tools and Electron/desktop apps.</p>
   <p>
     <a href="https://github.com/s66lem/glassbox/releases/latest"><img src="https://img.shields.io/github/v/release/s66lem/glassbox?style=flat-square&color=38bdf8" alt="Latest release"></a>
-    <a href="https://github.com/s66lem/glassbox/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/s66lem/glassbox/release.yml?style=flat-square&label=release%20build" alt="Release build status"></a>
-    <img src="https://img.shields.io/badge/rust-1.92%2B-e4e4e7?style=flat-square" alt="Rust 1.92+">
+    <a href="https://github.com/s66lem/glassbox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/s66lem/glassbox/ci.yml?branch=master&style=flat-square&label=CI" alt="CI status"></a>
+    <a href="https://github.com/s66lem/glassbox/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/s66lem/glassbox/release.yml?style=flat-square&label=release" alt="Release build status"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525b?style=flat-square" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-52525b?style=flat-square" alt="Windows, macOS, Linux">
   </p>
   <p>
+    <a href="https://s66lem.github.io/glassbox/">Live Demo</a> &middot;
     <a href="#install">Install</a> &middot;
     <a href="#quick-start">Quick Start</a> &middot;
     <a href="docs/cli-and-profiles.md">CLI &amp; Profiles</a> &middot;
@@ -89,6 +91,12 @@ glassbox ui
 # One-command audit of a local CLI (requires `node` on PATH; --ver defaults to "local")
 glassbox audit -- node -v
 
+# CI privacy gate: exit non-zero if score is withheld or drops below 80/100
+glassbox audit --min-score 80 -- ./my-cli --version
+
+# List all audited snapshots and privacy scores from the terminal (add --json for scripts)
+glassbox list
+
 # Audit an Electron/Chromium app (holds for 12s, then forcibly terminates the process tree)
 glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
 
@@ -96,8 +104,8 @@ glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
 glassbox run-profile profiles/prisma-cli.json
 ```
 
-**Browse bundled results without running a capture:**
-Open [site/index.html](site/index.html) directly in a browser, or read a sample Markdown diff card: [Prisma CLI 4.16.2 → 5.22.0](data/diffs/prisma-cli/4.16.2-to-5.22.0-3621fa7603b2da0c-rb4d6e27d.md) (bundled reports cover `Prisma CLI` `4.16.2`/`5.22.0`/`6.6.0`, `Astro CLI` `5.5.0`/`5.7.0`, and `Node.js Runtime` `24.19.0`).
+**Browse the live demo without installing:**
+Explore the hosted static site at **[s66lem.github.io/glassbox](https://s66lem.github.io/glassbox/)** (or open [site/index.html](site/index.html) locally), and view a sample Markdown diff card: [Prisma CLI 4.16.2 → 5.22.0](data/diffs/prisma-cli/4.16.2-to-5.22.0-3621fa7603b2da0c-rb4d6e27d.md) (bundled reports cover `Prisma CLI` `4.16.2`/`5.22.0`/`6.6.0`, `Astro CLI` `5.5.0`/`5.7.0`, and `Node.js Runtime` `24.19.0`).
 
 <p align="center">
   <img src="assets/screenshot-report.png" alt="Glassbox app report view showing privacy score badge and deduction breakdown chips">

@@ -1558,6 +1558,11 @@ fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Loads and deduplicates all `TelemetryReport` files under `reports_dir`.
+pub fn load_deduplicated_reports(reports_dir: &Path) -> Result<Vec<TelemetryReport>> {
+    Ok(deduplicate_reports(collect_json_files(reports_dir)?))
+}
+
 /// Deduplicates loaded reports by canonical `(app_slug, version)`, keeping the newest `generated_at`.
 pub fn deduplicate_reports(reports: Vec<TelemetryReport>) -> Vec<TelemetryReport> {
     let mut best: BTreeMap<(String, String), TelemetryReport> = BTreeMap::new();

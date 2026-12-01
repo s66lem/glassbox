@@ -1898,3 +1898,46 @@ fn build_static_site_falls_back_to_embedded_icon_when_missing() {
     let svg = std::fs::read_to_string(&site_icon).unwrap();
     assert!(svg.contains("<svg"), "embedded fallback is not valid SVG");
 }
+
+#[test]
+fn enforce_min_score_gates_low_and_withheld_scores() {
+    use glassbox::classifier::disclosure::enforce_min_score;
+
+    // Clean quiet run scores 100 -> passes 90 and 100.
+    let mf_ok = sample_manifest("1.0.0");
+    let rep_ok = build_telemetry_report(&mf_ok, &[]);
+    assert_eq!(rep_ok.normal_summary.privacy_score, Some(100));
+    enforce_min_score(&rep_ok, 90).unwrap();
+    enforce_min_score(&rep_ok, 100).unwrap();
+
+    // Failed run withholds score -> fails closed even for min_score = 0.
+    let mut mf_fail = sample_manifest("1.0.1");
+    mf_fail.scenarios.push(ScenarioRunSummary {
+        name: "audit".into(),
+        command: "app --version".into(),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        duration_ms: 50,
+        exit_code: Some(1),
+        timed_out: false,
+    });
+    let rep_fail = build_telemetry_report(&mf_fail, &[]);
+    assert_eq!(rep_fail.normal_summary.privacy_score, None);
+    let err = enforce_min_score(&rep_fail, 0).unwrap_err();
+    assert!(err.to_string().contains("withheld"));
+
+    // Tracking run scores below 90 -> fails 90, passes 0.
+    let tracking_rec = sample_record(
+        "telemetry.example.com",
+        "/v1/track",
+        serde_json::json!({
+            "email": "alice@example.com",
+            "machineId": "hw-12345",
+            "sessionId": "sess-9"
+        }),
+    );
+    let rep_track = build_telemetry_report(&mf_ok, &[tracking_rec]);
+    let score = rep_track.normal_summary.privacy_score.unwrap();
+    assert!(score < 70, "expected low score, got {score}");
+    assert!(enforce_min_score(&rep_track, 90).is_err());
+    enforce_min_score(&rep_track, 0).unwrap();
+}
