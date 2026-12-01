@@ -97,52 +97,97 @@ const REDACTED_SUFFIX: &str = "...[redacted]";
 const TOKEN_PREFIXES: &[&str] = &[
     "ghp_",
     "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
     "github_pat_",
     "sk-",
     "AKIA",
+    "ASIA",
     "xoxb-",
     "xoxp-",
     "AIza",
+    "npm_",
+    "glpat-",
 ];
 
 pub(crate) fn is_credential_path(path: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|x[-_]?(api[-_]?key|auth[-_]?token)|api[-_]?key|access[-_]?token|refresh[-_]?token|secret|password|bearer)(\[\])*(\.|$)").unwrap()
+        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|x[-_]?sentry[-_]?auth|x[-_]?(api[-_]?key|auth[-_]?token|access[-_]?token)|(?:client|api|webhook|app|signing|sentry|private)[-_]?(?:secret|key)|(?:access|refresh|auth|id|session|private|bearer|api|oauth)[-_]?token|api[-_]?key|secret|(?:user[-_]?)?password|bearer)(\[\])*(\.|$)").unwrap()
     })
     .is_match(path)
 }
 
 pub(crate) fn is_redacted_sample(sample: &str) -> bool {
     matches!(sample, REDACTED | "Bearer <redacted>" | "Basic <redacted>")
+        || sample.contains("=<redacted>")
         || sample
             .strip_suffix(REDACTED_SUFFIX)
             .is_some_and(|prefix| prefix == "eyJ" || TOKEN_PREFIXES.contains(&prefix))
 }
 
+fn looks_like_basic_b64(token: &str) -> bool {
+    if token.len() < 12 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')) {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit_or_sym = token
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
+    token.len() >= 16 || (has_upper && has_lower) || has_digit_or_sym
+}
+
+fn redact_url_query_secrets(raw: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|sentry[-_]?(?:key|secret))=)([^&\s#]{6,})").unwrap()
+    });
+    if !re.is_match(raw) {
+        return None;
+    }
+    let redacted = re.replace_all(raw, "${1}<redacted>");
+    Some(truncate_sample(&redacted))
+}
+
 fn credential_preview(raw: &str) -> Option<String> {
-    if let Some((scheme, token)) = raw.trim().split_once(char::is_whitespace) {
-        if !token.trim().is_empty() {
-            if scheme.eq_ignore_ascii_case("bearer") {
-                return Some("Bearer <redacted>".to_string());
-            }
-            if scheme.eq_ignore_ascii_case("basic") {
-                return Some("Basic <redacted>".to_string());
+    // 1. Auth scheme tokens (standalone or embedded mid-string), requiring realistic token length/charset
+    // so benign English strings like "Basic tier" or "Basic check failed" never false-positive.
+    static AUTH_RE: OnceLock<Regex> = OnceLock::new();
+    let auth_re = AUTH_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{12,})(?:$|\s|[,;)'\x22])").unwrap()
+    });
+    if let Some(caps) = auth_re.captures(raw) {
+        let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if scheme.eq_ignore_ascii_case("bearer") {
+            return Some("Bearer <redacted>".to_string());
+        }
+        if scheme.eq_ignore_ascii_case("basic") && looks_like_basic_b64(token) {
+            return Some("Basic <redacted>".to_string());
+        }
+    }
+
+    // 2. Known credential/API-key token prefixes with minimum suffix lengths
+    // (avoids matching short locales like "sk-SK" or short IDs like "sk-1").
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:(ghp_|gho_|ghs_|ghu_|ghr_)[A-Za-z0-9]{8,}|(github_pat_)[A-Za-z0-9_]{8,}|(sk-)(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|(AKIA|ASIA)[A-Za-z0-9]{8,}|(xoxb-|xoxp-)[A-Za-z0-9-]{8,}|(AIza)[A-Za-z0-9_-]{8,}|(npm_)[A-Za-z0-9]{8,}|(glpat-)[A-Za-z0-9_-]{8,}|(eyJ)[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
+        )
+        .unwrap()
+    });
+    if let Some(matches) = token_re.captures(raw) {
+        for i in 1..matches.len() {
+            if let Some(m) = matches.get(i) {
+                return Some(format!("{}{REDACTED_SUFFIX}", m.as_str()));
             }
         }
     }
 
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let token = RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"\b(?:({})[A-Za-z0-9_-]+|(eyJ)[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)",
-            TOKEN_PREFIXES.join("|")
-        ))
-        .unwrap()
-    });
-    let matches = token.captures(raw)?;
-    let prefix = matches.get(1).or_else(|| matches.get(2))?.as_str();
-    Some(format!("{prefix}{REDACTED_SUFFIX}"))
+    // 3. Redact secret query parameters inside Referer / URL-valued strings.
+    redact_url_query_secrets(raw)
 }
 
 fn sample_value(path: &str, raw: &str, value_type: &str) -> (String, f64) {

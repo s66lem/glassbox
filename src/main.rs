@@ -52,8 +52,30 @@ impl ReportOptions {
         &self,
         report: &TelemetryReport,
         policy: Option<&PrivacyPolicy>,
+        min_score: Option<u8>,
     ) -> Result<()> {
-        let evaluation = policy.map(|policy| evaluate_policy(report, policy));
+        let mut evaluation = policy.map(|p| evaluate_policy(report, p));
+        if let Some(threshold) = min_score {
+            if let Err(err) = enforce_min_score(report, threshold) {
+                let eval = evaluation.get_or_insert_with(|| glassbox::policy::PolicyEvaluation {
+                    passed: true,
+                    violations: Vec::new(),
+                });
+                let already_same = eval
+                    .violations
+                    .iter()
+                    .any(|v| v.rule_id == "minScore" && v.message == err.to_string());
+                if !already_same {
+                    eval.violations.push(glassbox::policy::PolicyViolation {
+                        rule_id: "minScore".to_string(),
+                        message: err.to_string(),
+                        host: None,
+                        category: None,
+                    });
+                    eval.passed = false;
+                }
+            }
+        }
         if let Some(path) = &self.sarif {
             write_sarif(path, report, evaluation.as_ref())?;
             println!("[sarif] Wrote {}", display_out_path(path));
@@ -419,10 +441,7 @@ async fn main() -> Result<()> {
             let report = build_telemetry_report(&cap.manifest, &cap.records);
             save_report(&root, &report)?;
             cmd_build_site(&root)?;
-            report_options.export_and_enforce(&report, policy.as_ref())?;
-            if let Some(threshold) = min_score {
-                enforce_min_score(&report, threshold)?;
-            }
+            report_options.export_and_enforce(&report, policy.as_ref(), min_score)?;
         }
         Commands::List { json } => {
             cmd_list(&root, json)?;
@@ -472,7 +491,7 @@ async fn main() -> Result<()> {
             let records = read_records_jsonl_streaming(&records_path)?;
             let report = build_telemetry_report(&mf, &records);
             save_report(&root, &report)?;
-            report_options.export_and_enforce(&report, policy.as_ref())?;
+            report_options.export_and_enforce(&report, policy.as_ref(), None)?;
         }
         Commands::Diff {
             from_report,

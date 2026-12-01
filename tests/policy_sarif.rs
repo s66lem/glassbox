@@ -421,3 +421,61 @@ fn diff_cli_gates_regression_and_inconclusive_after_saving() {
         }
     }
 }
+
+#[test]
+fn policy_fails_closed_on_unknown_fields_bad_wildcards_and_trailing_dots_and_sarif_has_locations() {
+    // Unknown field typo must fail deserialization instead of silently failing open.
+    let bad_json = r#"{"min_score": 80}"#;
+    assert!(serde_json::from_str::<PrivacyPolicy>(bad_json).is_err());
+
+    // Invalid wildcard patterns fail validation.
+    let mut bad_wild = PrivacyPolicy::default();
+    bad_wild.deny_domains.push("*".into());
+    assert!(bad_wild.validate().is_err());
+    bad_wild.deny_domains = vec!["api.*.example.com".into()];
+    assert!(bad_wild.validate().is_err());
+
+    // Trailing-dot FQDN matches denyDomains cleanly.
+    let mut mf = manifest("1.0.0");
+    mf.app_slug = "dot-app".into();
+    mf.app_name = "Dot App".into();
+    let rec: CaptureRecord = serde_json::from_value(json!({
+        "id": "1",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "elapsedMs": 1,
+        "scenario": "audit",
+        "protocol": "https",
+        "method": "POST",
+        "url": "https://o1.ingest.sentry.io./api/1/envelope/",
+        "host": "o1.ingest.sentry.io.",
+        "port": 443,
+        "path": "/api/1/envelope/",
+        "query": "",
+        "requestHeaders": {"content-type": "application/json"},
+        "requestBodyBase64": STANDARD.encode(b"{\"email\":\"a@b.com\"}"),
+        "requestBodyBytes": 19,
+        "responseStatus": 200,
+        "durationMs": 5,
+        "process": {"pid": 1, "name": "dot-app", "source": "test"}
+    }))
+    .unwrap();
+    let report = build_telemetry_report(&mf, &[rec]);
+    let policy = PrivacyPolicy {
+        deny_domains: vec!["*.sentry.io".into()],
+        ..Default::default()
+    };
+    let eval = evaluate_policy(&report, &policy);
+    assert!(!eval.passed);
+    assert!(eval.violations.iter().any(|v| v.rule_id == "denyDomains"));
+
+    // Every SARIF result must carry locations[].physicalLocation.artifactLocation.uri for GitHub Code Scanning.
+    let sarif = build_sarif_log(&report, Some(&eval));
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    for res in results {
+        let uri = res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert_eq!(uri, "data/reports/dot-app/1.0.0.json");
+    }
+}

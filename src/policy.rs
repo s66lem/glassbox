@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PrivacyPolicy {
     #[serde(deserialize_with = "deserialize_min_score")]
     pub min_score: Option<u8>,
@@ -17,6 +17,39 @@ pub struct PrivacyPolicy {
     pub allow_domains: Vec<String>,
     pub max_requests: Option<usize>,
     pub max_unique_domains: Option<usize>,
+}
+
+impl PrivacyPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.min_score.is_some_and(|s| s > 100) {
+            anyhow::bail!("minScore must be between 0 and 100");
+        }
+        for (field, list) in [
+            ("denyDomains", &self.deny_domains),
+            ("allowDomains", &self.allow_domains),
+        ] {
+            for pat in list {
+                let norm = normalize_host(pat);
+                if norm.is_empty() {
+                    anyhow::bail!("{field} contains an empty domain pattern");
+                }
+                if let Some(rest) = norm.strip_prefix("*.") {
+                    if rest.is_empty() || rest.contains('*') || rest.starts_with('.') {
+                        anyhow::bail!("{field} contains invalid wildcard pattern \"{pat}\"");
+                    }
+                } else if norm.contains('*') {
+                    anyhow::bail!(
+                        "{field} contains unsupported wildcard pattern \"{pat}\" (use exact host or \"*.example.com\")"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn deserialize_min_score<'de, D: Deserializer<'de>>(
@@ -55,14 +88,17 @@ fn violation(rule_id: &str, message: impl Into<String>) -> PolicyViolation {
 }
 
 fn any_pattern_matches(patterns: &[String], host: &str) -> bool {
+    let norm_host = normalize_host(host);
     patterns.iter().any(|pattern| {
-        if let Some(suffix) = pattern.strip_prefix("*.") {
+        let norm_pat = normalize_host(pattern);
+        if let Some(suffix) = norm_pat.strip_prefix("*.") {
             !suffix.is_empty()
-                && host
-                    .strip_suffix(&suffix.to_ascii_lowercase())
+                && !suffix.contains('*')
+                && norm_host
+                    .strip_suffix(suffix)
                     .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
         } else {
-            host.eq_ignore_ascii_case(pattern)
+            !norm_pat.is_empty() && norm_host == norm_pat
         }
     })
 }
@@ -114,7 +150,8 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
         .iter()
         .map(|domain| &domain.host)
         .chain(&report.tls_blocked_hosts)
-        .map(|host| host.to_ascii_lowercase())
+        .map(|host| normalize_host(host))
+        .filter(|host| !host.is_empty())
         .collect();
     for host in &hosts {
         if any_pattern_matches(&policy.deny_domains, host) {
@@ -162,6 +199,10 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
 pub fn load_policy(path: &Path) -> Result<PrivacyPolicy> {
     let bytes =
         std::fs::read(path).with_context(|| format!("Failed to read policy {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("Failed to parse policy {} as JSON", path.display()))
+    let policy: PrivacyPolicy = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Failed to parse policy {} as JSON", path.display()))?;
+    policy
+        .validate()
+        .with_context(|| format!("Invalid policy in {}", path.display()))?;
+    Ok(policy)
 }

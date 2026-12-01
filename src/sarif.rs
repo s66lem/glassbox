@@ -1,3 +1,4 @@
+use crate::capture::harness::safe_path_segment;
 use crate::classifier::domains::classify_domain;
 use crate::policy::PolicyEvaluation;
 use crate::types::{FieldRiskCategory, RunHealth, TelemetryReport};
@@ -51,6 +52,11 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
         .iter()
         .map(|domain| (domain.host.to_ascii_lowercase(), &domain.vendor))
         .collect();
+    let artifact_uri = format!(
+        "data/reports/{}/{}.json",
+        safe_path_segment(&report.app_slug),
+        safe_path_segment(&report.version)
+    );
     let finding = |id: &str,
                    level: &str,
                    message: String,
@@ -67,7 +73,17 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
         properties["score"] = json!(summary.privacy_score);
         properties["grade"] = json!(summary.privacy_grade);
         properties["scoreProvisional"] = json!(summary.score_provisional);
-        json!({"ruleId": id, "level": level, "message": {"text": message}, "properties": properties})
+        json!({
+            "ruleId": id,
+            "level": level,
+            "message": {"text": message},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": artifact_uri}
+                }
+            }],
+            "properties": properties
+        })
     };
 
     let mut results = Vec::new();

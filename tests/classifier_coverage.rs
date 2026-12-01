@@ -223,7 +223,7 @@ fn redacts_credentials_before_storing_report_samples() {
             "github_pat_Synthetic",
             "github_pat_...[redacted]",
         ),
-        ("openaiToken", "sk-Synthetic", "sk-...[redacted]"),
+        ("openaiToken", "sk-SyntheticKey99", "sk-...[redacted]"),
         ("awsToken", "AKIASynthetic", "AKIA...[redacted]"),
         ("slackBot", "xoxb-Synthetic", "xoxb-...[redacted]"),
         ("slackUser", "xoxp-Synthetic", "xoxp-...[redacted]"),
@@ -423,4 +423,66 @@ fn report_for<const N: usize>(
         truncated_records: 0,
     };
     build_telemetry_report(&manifest, &[record])
+}
+
+#[test]
+fn benign_values_do_not_false_positive_while_bypass_vectors_are_redacted() {
+    let report = report_for(
+        serde_json::json!({
+            "plan": "Basic tier",
+            "status": "Basic check failed",
+            "locale": "sk-SK",
+            "client_secret": "super-secret-client-val-999",
+            "debug_log": "Authorization: Bearer myVeryLongSecretTokenValue12345"
+        }),
+        [
+            ("x-sentry-auth", "Sentry sentry_key=deadbeef1234567890, sentry_secret=s3cr3tval"),
+            ("referer", "https://app.example.com/cb?api_key=live_key_987654321&tab=home"),
+        ],
+        "",
+    );
+
+    let find = |path: &str| {
+        report
+            .fields
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("missing field {path}"))
+    };
+
+    // Benign strings must NOT be redacted or promoted to UserIdentity.
+    let plan = find("plan");
+    assert_eq!(plan.sample_values, vec!["Basic tier"]);
+    assert_ne!(plan.category, FieldRiskCategory::UserIdentity);
+
+    let status = find("status");
+    assert_eq!(status.sample_values, vec!["Basic check failed"]);
+    assert_ne!(status.category, FieldRiskCategory::UserIdentity);
+
+    let locale = find("locale");
+    assert_eq!(locale.sample_values, vec!["sk-SK"]);
+    assert_eq!(locale.category, FieldRiskCategory::EnvironmentContext);
+
+    // Compound secrets, mid-string Bearer tokens, X-Sentry-Auth, and Referer query secrets MUST redact.
+    let cs = find("client_secret");
+    assert_eq!(cs.category, FieldRiskCategory::UserIdentity);
+    assert_eq!(cs.sample_values, vec!["<redacted>"]);
+
+    let log = find("debug_log");
+    assert_eq!(log.category, FieldRiskCategory::UserIdentity);
+    assert_eq!(log.sample_values, vec!["Bearer <redacted>"]);
+
+    let sentry = find("header.x-sentry-auth");
+    assert_eq!(sentry.category, FieldRiskCategory::UserIdentity);
+    assert_eq!(sentry.sample_values, vec!["<redacted>"]);
+
+    let referer = find("header.referer");
+    assert_eq!(referer.category, FieldRiskCategory::UserIdentity);
+    assert!(referer.sample_values[0].contains("api_key=<redacted>"));
+    assert!(!referer.sample_values[0].contains("live_key_987654321"));
+
+    // Trailing-dot FQDN still classifies known vendors.
+    let dot_info = classify_domain("events.data.microsoft.com.");
+    assert_eq!(dot_info.vendor, "Microsoft");
+    assert_eq!(dot_info.category, DomainCategory::Telemetry);
 }

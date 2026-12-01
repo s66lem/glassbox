@@ -114,7 +114,7 @@ fn derive_vendor_from_host(host: &str) -> String {
 }
 
 pub fn classify_domain(raw_host: &str) -> DomainInfo {
-    let host = raw_host.to_ascii_lowercase();
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
     let rules = compiled_rules();
 
     if let Some(idx) = rules.set.matches(&host).iter().next() {

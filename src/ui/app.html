@@ -1184,20 +1184,27 @@
 
     function requestToCurl(rec) {
       // Single-quoted POSIX shell arguments keep captured values literal.
-      const quote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
-      const secret = /^(authorization|proxy-authorization|cookie|x-api-key)$/i;
+      const clean = (v) => String(v || "").replace(/[\r\n\0]/g, "");
+      const quote = (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
+      const secretHeader = /^(authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|api-key|access-token|refresh-token|x-token)$/i;
+      const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
+      const redactUrl = (u) => clean(u).replace(/([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|sentry[-_]?(?:key|secret))=)[^&\s#]{6,}/gi, "$1<REDACTED>");
       const framing = /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i;
-      const args = ["curl -q --globoff --proto '=http,https'", `--request ${quote(rec.method)}`];
+      const method = /^[A-Z0-9!#$%&'*+.^_`|~-]+$/i.test(clean(rec.method)) ? clean(rec.method) : "GET";
+      const safeUrl = redactUrl(rec.url);
+      const safeBody = clean(rec.requestBodyBase64);
+      const args = ["curl -q --globoff --proto '=http,https'", `--request ${quote(method)}`];
       for (const [name, value] of Object.entries(rec.headers || {})) {
         if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || framing.test(name) || /[\r\n\0]/.test(value)) continue;
-        const header = secret.test(name) ? `${name}: <REDACTED>` : value ? `${name}: ${value}` : `${name};`;
+        const isSecret = secretHeader.test(name) || secretValue.test(String(value));
+        const header = isSecret ? `${name}: <REDACTED>` : value ? `${name}: ${value}` : `${name};`;
         args.push(`--header ${quote(header)}`);
       }
-      if (rec.requestBodyBase64) args.push("--data-binary @-");
-      args.push(`--url ${quote(rec.url)}`);
+      if (safeBody) args.push("--data-binary @-");
+      args.push(`--url ${quote(safeUrl)}`);
       const command = args.join(" ");
-      if (rec.requestBodyBase64) {
-        return `printf '%s' ${quote(rec.requestBodyBase64)} | base64 -d | ${command}`;
+      if (safeBody) {
+        return `printf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
       }
       return rec.requestBytes > 0 ? `# Request body unavailable in the capture\n${command}` : command;
     }

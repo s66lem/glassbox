@@ -20,12 +20,31 @@ All subcommands accept `--data-dir <DIR>` (or `GLASSBOX_HOME`) to override the w
 | Command | Behavior & Defaults |
 | --- | --- |
 | `glassbox ui [--port 4173] [--no-open]` | Starts the loopback web UI on `127.0.0.1`, prints the launch URL containing the `#token=` session fragment, and opens the system browser unless `--no-open` is passed. `--port 0` selects a free OS port. |
-| `glassbox audit [--name NAME] [--ver LABEL] [--electron] [--hold-ms MS] [--min-score 0..100] -- <CMD> [ARGS...]` | Captures a local command, decodes it into `data/reports/`, and rebuilds `site/`. Defaults `--name` to the executable file stem, `--ver` to `local`, and timeout to `30s` when `--hold-ms` is omitted. `--hold-ms` is capped at `300000` ms (5 min); at expiry, the contained process tree is forcibly terminated. If `--min-score` is set, exits non-zero when the score is withheld or below the threshold (after saving the report). |
+| `glassbox audit [--name NAME] [--ver LABEL] [--electron] [--hold-ms MS] [--min-score 0..100] [--policy FILE] [--sarif OUT] -- <CMD> [ARGS...]` | Captures a local command, decodes it into `data/reports/`, and rebuilds `site/`. Defaults `--name` to the executable file stem, `--ver` to `local`, and timeout to `30s` when `--hold-ms` is omitted. `--hold-ms` is capped at `300000` ms (5 min); at expiry, the contained process tree is forcibly terminated. Writes `--sarif` (including policy/score violations) before exiting non-zero on `--policy` or `--min-score` failure. |
 | `glassbox list [--json]` | Prints all deduplicated reports and privacy scores in `data/reports/` as a formatted table (or machine-readable JSON with `--json`). |
 | `glassbox run-profile <PROFILE.json>` | Captures each version in the profile, decodes reports, diffs adjacent pairs, and rebuilds `site/`. |
-| `glassbox decode <MANIFEST.json>` | Decodes a manifest at any path by taking the basename of its `recordsFile` and resolving it beside the manifest (bundled captures live under `data/captures/<slug>/<version>/manifest.json`). |
-| `glassbox diff <FROM.json> <TO.json>` | Computes JSON and Markdown diffs in `data/diffs/` from two `TelemetryReport` files. |
+| `glassbox decode [--policy FILE] [--sarif OUT] <MANIFEST.json>` | Decodes a manifest at any path by taking the basename of its `recordsFile` and resolving it beside the manifest, with optional policy evaluation and SARIF 2.1.0 export. |
+| `glassbox diff [--fail-on-regression] [--fail-on-inconclusive] <FROM.json> <TO.json>` | Computes JSON and Markdown diffs in `data/diffs/` from two `TelemetryReport` files. Optionally exits non-zero (after saving) when the verdict is `regression` or `inconclusive`. |
 | `glassbox build-site` | Rebuilds `site/` from `data/reports/` and `data/diffs/`. |
+
+### Privacy Policy Files (`--policy`) & SARIF 2.1.0 (`--sarif`)
+
+Policy files deserialize strictly (`deny_unknown_fields`) into `PrivacyPolicy` in [src/policy.rs](../src/policy.rs). Example:
+
+```json
+{
+  "minScore": 80,
+  "requireHealthy": true,
+  "denyTelemetryDomains": true,
+  "denyCategories": ["user_identity", "device_fingerprint"],
+  "denyDomains": ["*.sentry.io"],
+  "allowDomains": ["api.example.com", "*.example.com"],
+  "maxRequests": 10,
+  "maxUniqueDomains": 3
+}
+```
+
+`--sarif <OUT>` writes SARIF 2.1.0 ([src/sarif.rs](../src/sarif.rs)) with deterministic rule IDs (`GB001`–`GB006`, `GB010` for policy violations) and `locations[].physicalLocation.artifactLocation.uri` compatible with GitHub Code Scanning (`github/codeql-action/upload-sarif`).
 
 ### Example Terminal Output
 

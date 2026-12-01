@@ -1071,7 +1071,7 @@ async fn serve_https_tunnel(
             Err(_) = tokio::time::timeout(
                 Duration::from_secs(10),
                 handled_rx.wait_for(|handled| *handled),
-            ) => Some("Timed out waiting for the first request".to_string()),
+            ) => None, // Idle HTTP/2 preconnect (e.g. Chromium) closed quietly without poisoning tlsBlockedHosts
             _ = shutdown_rx.changed() => None,
         }
     } else {
@@ -1195,21 +1195,23 @@ async fn read_bounded_request_body(
     }
 
     let read_fut = async {
-        // Reserve only the forwarding buffer allowance from `body_budget_kib` in ONE atomic
-        // acquisition so uploads never deadlock with each other or wait on slow responses.
-        let est_bytes = known_len.unwrap_or(MAX_FORWARD_REQUEST_BYTES);
-        let reserve_kib = est_bytes
+        // Reserve forwarding buffer allowance from `body_budget_kib`. Known-length bodies acquire
+        // their exact budget upfront; unknown-length bodies (common on HTTP/2 END_STREAM) start
+        // with a 256 KiB slice so concurrent streams don't starve at 2 uploads, growing on demand.
+        const UNKNOWN_INITIAL_RESERVE_BYTES: usize = 256 * 1024;
+        let cap_limit = known_len.unwrap_or(MAX_FORWARD_REQUEST_BYTES);
+        let initial_bytes = known_len.unwrap_or(UNKNOWN_INITIAL_RESERVE_BYTES).min(cap_limit);
+        let mut reserved_kib = initial_bytes
             .div_ceil(1024)
             .clamp(1, MAX_SHARED_BODY_KIB) as u32;
 
         let mut permit = Arc::clone(body_budget_kib)
-            .acquire_many_owned(reserve_kib)
+            .acquire_many_owned(reserved_kib)
             .await
             .map_err(|_| "Proxy request body memory budget closed".to_string())?;
 
         // Bound Vec capacity strictly within the reserved ceiling at every instant (never allow
         // geometric doubling past `cap_limit`).
-        let cap_limit = est_bytes;
         let mut forward_vec: Vec<u8> = if let Some(cl) = known_len {
             Vec::with_capacity(cl)
         } else {
@@ -1225,6 +1227,16 @@ async fn read_bounded_request_body(
                     return Err(format!(
                         "Request body exceeded {cap_limit} byte proxy reservation limit"
                     ));
+                }
+                let needed_kib = total.div_ceil(1024).clamp(1, MAX_SHARED_BODY_KIB) as u32;
+                if needed_kib > reserved_kib {
+                    let extra = needed_kib - reserved_kib;
+                    let extra_permit = Arc::clone(body_budget_kib)
+                        .acquire_many_owned(extra)
+                        .await
+                        .map_err(|_| "Proxy request body memory budget closed".to_string())?;
+                    permit.merge(extra_permit);
+                    reserved_kib = needed_kib;
                 }
                 if total > forward_vec.capacity() {
                     let target = forward_vec
@@ -1647,6 +1659,11 @@ async fn send_upstream_headers(
         target.sni_host.clone(),
         target.port,
     );
+    let preserve_te_trailers = orig_headers.get_all(header::TE).iter().any(|v| {
+        v.to_str()
+            .map(|s| s.split(',').any(|part| part.trim().eq_ignore_ascii_case("trailers")))
+            .unwrap_or(false)
+    });
     let mut req = Request::new(Full::new(body));
     *req.method_mut() = method.clone();
     *req.headers_mut() = orig_headers.clone();
@@ -1731,6 +1748,11 @@ async fn send_upstream_headers(
             state.spawn_worker(conn);
             *req.version_mut() = Version::HTTP_2;
             *req.uri_mut() = uri;
+            // RFC 9113 §8.2.2 permits `te: trailers` in HTTP/2 (required by gRPC / OTLP-gRPC).
+            if preserve_te_trailers {
+                req.headers_mut()
+                    .insert(header::TE, HeaderValue::from_static("trailers"));
+            }
             let resp = sender
                 .send_request(req)
                 .await

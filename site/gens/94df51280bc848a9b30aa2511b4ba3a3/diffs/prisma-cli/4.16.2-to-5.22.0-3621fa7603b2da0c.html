@@ -96,11 +96,19 @@ tr:last-child td { border-bottom: none; }
 .disclosure-high { border-left-color: var(--danger); }
 .disclosure-medium { border-left-color: var(--warn); }
 .disclosure-low { border-left-color: var(--accent-2); }
-.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.controls { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
 input[type="search"] {
   background: var(--surface); color: var(--text); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem; width: min(280px, 100%);
 }
+.grade-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.grade-filter {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 0.8rem; cursor: pointer;
+}
+.grade-filter:hover, .grade-filter[aria-pressed="true"] { background: var(--surface-alt); color: var(--text); }
+.grade-filter:focus-visible, input[type="search"]:focus-visible { outline: 2px solid var(--accent); }
 .diff-add { color: var(--danger); font-weight: 600; }
 .diff-rem { color: var(--clean); font-weight: 600; }
 .plain-list { margin: 8px 0 0; padding-left: 20px; }

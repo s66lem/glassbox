@@ -18,12 +18,13 @@ target binary or profile
 | [src/lib.rs](../src/lib.rs) | Crate root and standalone workspace directory resolver (`resolve_workspace_root`). |
 | [src/main.rs](../src/main.rs) | CLI entry point (`clap` subcommands). |
 | [src/bin/glassbox-gui.rs](../src/bin/glassbox-gui.rs) | Frameless native desktop shell (`tao` + `wry`), drag-and-drop executable audit, 64×64 native window icon, and Windows 11 DWM / Snap Layouts / native Open File integration. |
-| [src/capture/](../src/capture/) | Ephemeral ECDSA P-256 CA (`ca.rs`), loopback HTTP/HTTPS MITM proxy (`proxy.rs`), clean-room runner and process-tree containment (`harness.rs`), and loopback socket-to-PID attribution (`process_map.rs`). |
-| [src/decoder/](../src/decoder/) | Chained `gzip`/`deflate`/`br`/`zstd` decompression (`decompress.rs`), payload decoders (`payload.rs`, `msgpack.rs`, `protobuf.rs`), and field normalization (`normalizer.rs`). |
+| [src/capture/](../src/capture/) | Ephemeral ECDSA P-256 CA with `h2`/`http/1.1` ALPN (`ca.rs`), loopback HTTP/1.1 + HTTP/2 + WebSocket MITM proxy (`proxy.rs`), clean-room runner and process-tree containment (`harness.rs`), and loopback socket-to-PID attribution (`process_map.rs`). |
+| [src/decoder/](../src/decoder/) | Chained `gzip`/`deflate`/`br`/`zstd` decompression (`decompress.rs`), payload decoders (`payload.rs`, `msgpack.rs`, `protobuf.rs`), OTLP attribute flattening, and credential-redacting field normalization (`normalizer.rs`). |
 | [src/classifier/](../src/classifier/) | Single-pass `RegexSet` domain and field classification with sample-value and Shannon-entropy checks (`domains.rs`, `fields.rs`), plain-English summaries, and privacy scoring (`disclosure.rs`). |
+| [src/policy.rs](../src/policy.rs), [src/sarif.rs](../src/sarif.rs) | Fail-closed JSON privacy guardrail evaluator and SARIF 2.1.0 exporter for GitHub Code Scanning. |
 | [src/diff/](../src/diff/) | Run-health-gated `v1 -> v2` diff engine (`engine.rs`) and Markdown report generator (`markdown.rs`). |
-| [src/site/mod.rs](../src/site/mod.rs) | Content-addressed, generation-swapped static HTML site publisher, embedded icon fallback, and standalone SHA-256 HTML manifest verifier (`verify_published_site`). |
-| [src/ui/](../src/ui/) | Loopback HTTP API server (`mod.rs`) and embedded single-page frontend (`app.html`). |
+| [src/site/mod.rs](../src/site/mod.rs) | Content-addressed, generation-swapped static HTML site publisher (with live search & grade filters), embedded icon fallback, transactional snapshot deletion, and standalone SHA-256 HTML manifest verifier (`verify_published_site`). |
+| [src/ui/](../src/ui/) | Loopback HTTP API server (`mod.rs`, including CSRF-protected `DELETE /api/reports/{slug}/{version}`) and embedded single-page frontend (`app.html`, with search, filters, Markdown/JSON export, and redacted `Copy curl`). |
 | [scripts/install.ps1](../scripts/install.ps1), [scripts/install.sh](../scripts/install.sh) | Local and GitHub Release installers (with SHA-256 verification) for Windows, macOS, and Linux. |
 | [scripts/mitmproxy_addon.py](../scripts/mitmproxy_addon.py) | Optional `mitmdump` addon emitting Glassbox `CaptureRecord` JSONL. |
 | [.github/workflows/release.yml](../.github/workflows/release.yml) | Cross-platform release workflow building Windows, macOS (`arm64`/`x64`), and Linux archives with `SHA256SUMS.txt`. |
@@ -58,7 +59,7 @@ target binary or profile
 
 ## Known Limitations
 
-- **Proxy-aware HTTP/1.1 & HTTPS only:** Programs that ignore proxy environment variables, open raw TCP/UDP/QUIC sockets, or enforce custom certificate pinning bypass inspection or appear in `tlsBlockedHosts`. Because `tlsBlockedHosts` also records TLS handshake timeouts and pre-request post-TLS protocol errors, an entry there does not prove certificate pinning.
+- **Proxy-aware HTTP/1.1, HTTP/2 & WebSocket over HTTP/HTTPS only:** Programs that ignore proxy environment variables, open raw TCP/UDP/QUIC sockets, or enforce custom certificate pinning bypass inspection or appear in `tlsBlockedHosts`. Because `tlsBlockedHosts` also records TLS handshake timeouts and pre-request post-TLS protocol errors, an entry there does not prove certificate pinning.
 - **Unauthenticated loopback proxy:** The capture proxy accepts local loopback connections without authenticating callers as members of the audited process tree.
 - **Dynamic analysis scope:** A quiet score (`100/100`) reflects only traffic observed through the proxy during the configured scenarios or `--hold-ms` window (plus a brief post-scenario proxy drain of `750 ms` and up to `1.2 s` for in-flight requests); telemetry gated behind sign-in flows or longer timers will not appear unless triggered.
 - **Socket-to-PID attribution:** Native loopback socket attribution uses `GetExtendedTcpTable` on Windows and `/proc/net/tcp` + `/proc/<pid>/fd` on Linux. Lookups fall back to the spawned root process hint when available (or `unknown` otherwise) on socket misses and on other Unix platforms such as macOS.

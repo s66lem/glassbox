@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Astro CLI 5.5.0 -&gt; 5.7.0 Diff — Glassbox</title>
+  <title>Prisma CLI 5.22.0 -&gt; 6.6.0 Diff — Glassbox</title>
   <link rel="icon" href="../../icon.svg" type="image/svg+xml">
   <script>try{var v=localStorage.getItem('glassbox-view');if(v==='tech'||v==='normal'){document.documentElement.dataset.view=v;}}catch(e){}</script>
   <style>
@@ -96,11 +96,19 @@ tr:last-child td { border-bottom: none; }
 .disclosure-high { border-left-color: var(--danger); }
 .disclosure-medium { border-left-color: var(--warn); }
 .disclosure-low { border-left-color: var(--accent-2); }
-.controls { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.controls { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
 input[type="search"] {
   background: var(--surface); color: var(--text); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+  border-radius: 8px; padding: 8px 12px; font-size: 0.9rem; width: min(280px, 100%);
 }
+.grade-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.grade-filter {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 0.8rem; cursor: pointer;
+}
+.grade-filter:hover, .grade-filter[aria-pressed="true"] { background: var(--surface-alt); color: var(--text); }
+.grade-filter:focus-visible, input[type="search"]:focus-visible { outline: 2px solid var(--accent); }
 .diff-add { color: var(--danger); font-weight: 600; }
 .diff-rem { color: var(--clean); font-weight: 600; }
 .plain-list { margin: 8px 0 0; padding-left: 20px; }
@@ -120,9 +128,9 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border
         <button type="button" class="view-btn" data-set-view="tech">Technical</button>
       </div>
     </header>
-<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;"><div><h1 style="margin:0;">Astro CLI Privacy Diff</h1><p class="subtitle"><a href="../../apps/astro-cli/5.5.0.html">v5.5.0</a> &rarr; <a href="../../apps/astro-cli/5.7.0.html">v5.7.0</a></p></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="badge badge-muted view-normal" style="font-size:0.86rem;padding:6px 14px;">Could not compare</span><span class="badge badge-muted view-tech" style="font-size:0.85rem;padding:6px 14px;">INCONCLUSIVE</span></div></div>
-<div class="view-normal"><div class="card banner banner-inconclusive" style="margin-top:18px;"><div class="stat-label">What Changed</div><p style="margin:6px 0 0;font-size:1.06rem;">We couldn&#39;t fairly compare v5.5.0 and v5.7.0 because one of the tests hit an error.</p><ul class="plain-list"><li>One of the versions did not finish running properly during testing, so comparing them could be misleading.</li></ul></div><div class="grid grid-2" style="margin-top:16px;"><div class="card"><strong>New Services Contacted</strong><p class="subtitle">None — no new companies or servers were added.</p></div><div class="card"><strong>Services Stopped Contacting</strong><p class="subtitle">None removed in this update.</p></div></div></div>
-<div class="view-tech"><div class="card" style="margin-top:18px;"><strong>Run failed or scenarios mismatched (5.5.0 -&gt; 5.7.0) — no privacy conclusion</strong><ul class="plain-list"><li>Parity check failed: v5.5.0: Scenario &quot;build-minimal&quot; exited with error code -1073740791.</li><li>Parity check failed: v5.7.0: Scenario &quot;build-minimal&quot; exited with error code 1.</li></ul></div><div class="grid grid-4" style="margin-top:16px;"><div class="card"><div class="stat-label">Requests</div><div class="stat-value">1 &rarr; 1</div><div class="subtitle">0</div></div><div class="card"><div class="stat-label">Body Volume</div><div class="stat-value">788 B &rarr; 788 B</div><div class="subtitle">0 B</div></div><div class="card"><div class="stat-label">Fields Added / Removed</div><div class="stat-value">+0 / -0</div></div><div class="card"><div class="stat-label">Domains Added / Removed</div><div class="stat-value">+0 / -0</div></div></div><h2 class="section-title">Domain Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Domain</th><th>Vendor</th><th>Category</th><th>Purpose</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No domain additions or removals (1 unchanged).</td></tr></tbody></table></div><h2 class="section-title">Collected Field Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Field Path</th><th>Source</th><th>Category</th><th>Sample (Clean-Room)</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No field schema changes detected.</td></tr></tbody></table></div></div>
+<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;"><div><h1 style="margin:0;">Prisma CLI Privacy Diff</h1><p class="subtitle"><a href="../../apps/prisma-cli/5.22.0.html">v5.22.0</a> &rarr; <a href="../../apps/prisma-cli/6.6.0.html">v6.6.0</a></p></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="badge badge-info mono">46 &rarr; 46 (0)</span><span class="badge badge-info view-normal" style="font-size:0.86rem;padding:6px 14px;">No change</span><span class="badge badge-info view-tech" style="font-size:0.85rem;padding:6px 14px;">UNCHANGED</span></div></div>
+<div class="view-normal"><div class="card banner banner-watch" style="margin-top:18px;"><div class="stat-label">What Changed</div><p style="margin:6px 0 0;font-size:1.06rem;">Nothing changed between v5.22.0 and v6.6.0 — it sends the same data as before.</p><ul class="plain-list"><li>Sends the exact same information to the same servers as the previous version.</li></ul></div><div class="grid grid-2" style="margin-top:16px;"><div class="card"><strong>New Services Contacted</strong><p class="subtitle">None — no new companies or servers were added.</p></div><div class="card"><strong>Services Stopped Contacting</strong><p class="subtitle">None removed in this update.</p></div></div></div>
+<div class="view-tech"><div class="card" style="margin-top:18px;"><strong>Telemetry footprint unchanged between 5.22.0 and 6.6.0</strong><ul class="plain-list"><li>No domain, endpoint, or payload schema changes detected.</li></ul></div><div class="grid grid-4" style="margin-top:16px;"><div class="card"><div class="stat-label">Requests</div><div class="stat-value">1 &rarr; 1</div><div class="subtitle">0</div></div><div class="card"><div class="stat-label">Body Volume</div><div class="stat-value">0 B &rarr; 0 B</div><div class="subtitle">0 B</div></div><div class="card"><div class="stat-label">Fields Added / Removed</div><div class="stat-value">+0 / -0</div></div><div class="card"><div class="stat-label">Domains Added / Removed</div><div class="stat-value">+0 / -0</div></div></div><h2 class="section-title">Domain Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Domain</th><th>Vendor</th><th>Category</th><th>Purpose</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No domain additions or removals (1 unchanged).</td></tr></tbody></table></div><h2 class="section-title">Collected Field Delta</h2><div class="card" style="overflow-x:auto;"><table><thead><tr><th>Change</th><th>Field Path</th><th>Source</th><th>Category</th><th>Sample (Clean-Room)</th></tr></thead><tbody><tr><td colspan="5" style="color:var(--muted);">No field schema changes detected.</td></tr></tbody></table></div></div>
     <footer>Clean-room isolated captures with zero real user data. Generated by Glassbox (Rust).</footer>
   </div>
   <script>

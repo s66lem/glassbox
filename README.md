@@ -27,10 +27,10 @@
 
 | Stage | Behavior |
 | --- | --- |
-| **Capture** | Runs targets with an ephemeral root CA, a local loopback MITM proxy, isolated home/temp directories, and socket-to-PID attribution. |
-| **Decode & Classify** | Unpacks chained compression and structured payloads (JSON, NDJSON, Sentry envelopes, form/query, multipart, MessagePack, schemaless Protobuf) and labels domains and fields by risk category. |
-| **Score** | Assigns eligible runs a `0–100` (`A`–`F`) privacy score with itemized deductions, provisional caps (`*`) on partial captures, and withheld scores (`—`) on failed or uninspectable runs. |
-| **Diff & View** | Compares consecutive versions with run-health gating and publishes to a native desktop app (`glassbox-gui`), a local browser UI (`glassbox ui`), Markdown diff cards, and a static HTML site (`site/`). |
+| **Capture** | Runs targets with an ephemeral root CA, a loopback HTTP/1.1 + HTTP/2 (ALPN) + WebSocket MITM proxy, isolated home/temp directories, and socket-to-PID attribution. |
+| **Decode & Classify** | Unpacks chained compression and structured payloads (JSON, NDJSON, OTLP attributes, Sentry envelopes, form/query, multipart, MessagePack, schemaless Protobuf), classifies domains and fields, and redacts credential samples. |
+| **Score & Gate** | Assigns eligible runs a `0–100` (`A`–`F`) privacy score with itemized deductions, enforces `--min-score` / `--policy` guardrails, and exports SARIF 2.1.0 for GitHub Code Scanning. |
+| **Diff & View** | Compares consecutive versions with run-health gating (`--fail-on-regression`) and publishes to a native desktop app (`glassbox-gui`), local browser UI (`glassbox ui`), Markdown diff cards, and an interactive static HTML site (`site/`). |
 
 ## Install
 
@@ -91,8 +91,8 @@ glassbox ui
 # One-command audit of a local CLI (requires `node` on PATH; --ver defaults to "local")
 glassbox audit -- node -v
 
-# CI privacy gate: exit non-zero if score is withheld or drops below 80/100
-glassbox audit --min-score 80 -- ./my-cli --version
+# CI privacy gate + SARIF 2.1.0 export for GitHub Code Scanning
+glassbox audit --min-score 80 --policy policy.json --sarif results.sarif -- ./my-cli --version
 
 # List all audited snapshots and privacy scores from the terminal (add --json for scripts)
 glassbox list
@@ -102,6 +102,9 @@ glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
 
 # Capture, decode, diff, and rebuild site/ for a multi-version profile
 glassbox run-profile profiles/prisma-cli.json
+
+# Fail CI if a new version introduces a privacy regression
+glassbox diff --fail-on-regression data/reports/prisma-cli/4.16.2.json data/reports/prisma-cli/6.6.0.json
 ```
 
 **Browse the live demo without installing:**

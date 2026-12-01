@@ -119,7 +119,7 @@ async fn connect(
     TokioIo::new(tls)
 }
 
-fn assert_end_to_end_headers(headers: &HeaderMap) {
+fn assert_end_to_end_headers(headers: &HeaderMap, expect_te_trailers: bool) {
     for name in [
         "connection",
         "keep-alive",
@@ -130,9 +130,13 @@ fn assert_end_to_end_headers(headers: &HeaderMap) {
         "upgrade",
         "x-hop",
         "x-other-hop",
-        "te",
     ] {
         assert!(!headers.contains_key(name), "forwarded header {name}");
+    }
+    if expect_te_trailers {
+        assert_eq!(headers.get("te").and_then(|v| v.to_str().ok()), Some("trailers"));
+    } else {
+        assert!(!headers.contains_key("te"), "forwarded header te");
     }
     assert_eq!(headers["x-end-to-end"], "preserved");
 }
@@ -146,7 +150,7 @@ async fn telemetry_round_trip(downstream_alpn: &[u8], upstream_alpn: &[u8], stre
         async move {
             assert_eq!(req.method(), Method::POST);
             assert_eq!(req.uri().path(), "/v1/telemetry");
-            assert_end_to_end_headers(req.headers());
+            assert_end_to_end_headers(req.headers(), downstream_http2 && upstream_http2);
             let authority = if upstream_http2 {
                 assert_eq!(req.version(), Version::HTTP_2);
                 assert_eq!(req.uri().scheme_str(), Some("https"));
@@ -268,7 +272,7 @@ async fn telemetry_round_trip(downstream_alpn: &[u8], upstream_alpn: &[u8], stre
         let (index, response) = result.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-authority"], authority);
-        assert_end_to_end_headers(response.headers());
+        assert_end_to_end_headers(response.headers(), false);
         let echoed = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(echoed, payloads[index].1);
     }
