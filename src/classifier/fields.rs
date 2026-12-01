@@ -1,3 +1,4 @@
+use crate::decoder::normalizer::{is_credential_path, is_redacted_sample};
 use crate::types::FieldRiskCategory;
 use regex::{Regex, RegexSet};
 use std::sync::OnceLock;
@@ -35,6 +36,21 @@ fn compiled_field_rules() -> &'static CompiledFieldRules {
     static RULES: OnceLock<CompiledFieldRules> = OnceLock::new();
     RULES.get_or_init(|| {
         let specs: &[(&str, FieldRiskCategory, &str)] = &[
+            (
+                r"(?i)(^|[._-])enduser\.id([._-]|$)",
+                FieldRiskCategory::UserIdentity,
+                "Collects an end-user identifier",
+            ),
+            (
+                r"(?i)(^|[._-])(host|device)\.id([._-]|$)",
+                FieldRiskCategory::DeviceFingerprint,
+                "Transmits a persistent host or device identifier",
+            ),
+            (
+                r"(?i)(^|[._-])(host\.arch|os\.(type|version)|service\.name|telemetry\.sdk)([._-]|$)",
+                FieldRiskCategory::EnvironmentContext,
+                "Identifies the host environment, service, or telemetry SDK",
+            ),
             (
                 r"(?i)(^|[._-])(email|e_mail|user_?email|author_?email)([._-]|$)",
                 FieldRiskCategory::UserIdentity,
@@ -101,6 +117,13 @@ pub fn classify_field(
     samples: &[String],
     max_entropy: f64,
 ) -> FieldClassification {
+    if is_credential_path(field_path) || samples.iter().any(|sample| is_redacted_sample(sample)) {
+        return FieldClassification {
+            category: FieldRiskCategory::UserIdentity,
+            reason: "Transmits authentication credentials or a secret",
+        };
+    }
+
     for s in samples {
         if email_re().is_match(s) {
             return FieldClassification {
