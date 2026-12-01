@@ -10,6 +10,18 @@ pub mod ui;
 
 use std::path::{Path, PathBuf};
 
+/// Formats a snapshot version label consistently across CLI, GUI, static site, and reports:
+/// `"local"` -> `"(local)"`, `"v1.0"` -> `"v1.0"`, `"1.0.0"` -> `"v1.0.0"`.
+pub fn version_label(version: &str) -> String {
+    if version.eq_ignore_ascii_case("local") {
+        "(local)".to_string()
+    } else if version.starts_with('v') || version.starts_with('V') {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    }
+}
+
 /// Returns true if `dir` looks like an existing Glassbox workspace/repository root.
 pub fn is_workspace_dir(dir: &Path) -> bool {
     dir.join("profiles").is_dir()

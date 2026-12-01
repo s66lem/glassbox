@@ -4,7 +4,7 @@
 .DESCRIPTION
     Supports two modes:
       - Local repo install:  .\scripts\install.ps1 -Local
-      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.2.1]
+      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.2.2]
     Installs binaries to %LOCALAPPDATA%\Glassbox\bin, seeds starter profiles into
     %LOCALAPPDATA%\Glassbox\profiles (without overwriting existing files), adds the bin
     directory to the User PATH, and creates a Start Menu shortcut for Glassbox.
@@ -23,9 +23,33 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Enforce TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework defaults can otherwise allow older TLS).
+try {
+    $proto = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    if ([Enum]::IsDefined([Net.SecurityProtocolType], "Tls13")) {
+        $proto = $proto -bor [Net.SecurityProtocolType]::Tls13
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $proto
+} catch {}
+
 function Ensure-Dir([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
         [void][System.IO.Directory]::CreateDirectory($Path)
+    }
+}
+
+function Assert-ValidRepo([string]$Slug) {
+    if ($Slug -notmatch "\A([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)\z") {
+        throw "Invalid -Repo '$Slug' (expected owner/repo)."
+    }
+    if ($Matches[1] -in @(".", "..") -or $Matches[2] -in @(".", "..")) {
+        throw "Invalid -Repo '$Slug' (path segments '.' and '..' are not allowed)."
+    }
+}
+
+function Assert-ValidTag([string]$Tag, [string]$Label = "-Version") {
+    if ($Tag -notmatch "\A[A-Za-z0-9._+-]+\z" -or $Tag -in @(".", "..")) {
+        throw "Invalid $Label '$Tag'."
     }
 }
 
@@ -36,23 +60,78 @@ function Resolve-LatestReleaseTag([string]$RepoSlug) {
     $req.AllowAutoRedirect = $false
     $req.UserAgent = "glassbox-installer"
     $resp = $null
+    $location = $null
     try {
         $resp = $req.GetResponse()
         $location = $resp.Headers["Location"]
     } catch [System.Net.WebException] {
         $resp = $_.Exception.Response
-        $location = if ($resp) { $resp.Headers["Location"] } else { $null }
+        if ($resp) { $location = $resp.Headers["Location"] }
     } finally {
         if ($resp) { $resp.Close() }
     }
-    if ($location -and $location -match "/releases/tag/([^/?#]+)$") {
-        return $Matches[1]
+    if ($location) {
+        $resolvedUri = [Uri]::new([Uri]$url, $location)
+        $expectedPrefix = "https://github.com/$RepoSlug/releases/tag/"
+        if ($resolvedUri.Scheme -eq "https" -and $resolvedUri.AbsoluteUri.StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $tag = $resolvedUri.AbsoluteUri.Substring($expectedPrefix.Length).Split(@('?', '#'))[0]
+            Assert-ValidTag $tag "resolved release tag"
+            return $tag
+        }
     }
     $api = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "glassbox-installer" } -UseBasicParsing
     if ($api -and $api.tag_name) {
-        return [string]$api.tag_name
+        $tag = [string]$api.tag_name
+        Assert-ValidTag $tag "resolved release tag"
+        return $tag
     }
     throw "Failed to resolve latest release tag for $RepoSlug"
+}
+
+function Download-HttpsFile([string]$Url, [string]$OutFile) {
+    $current = [Uri]$Url
+    for ($hop = 0; $hop -lt 6; $hop++) {
+        if ($current.Scheme -ne "https") {
+            throw "Refusing non-HTTPS download URL: $($current.AbsoluteUri)"
+        }
+        $req = [System.Net.HttpWebRequest]::Create($current)
+        $req.Method = "GET"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "glassbox-installer"
+        $resp = $null
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            $code = [int]$resp.StatusCode
+            if ($code -ge 300 -and $code -lt 400 -and $resp.Headers["Location"]) {
+                $current = [Uri]::new($current, $resp.Headers["Location"])
+                continue
+            }
+            $inStream = $resp.GetResponseStream()
+            $outStream = [System.IO.File]::Create($OutFile)
+            try {
+                $inStream.CopyTo($outStream)
+            } finally {
+                $outStream.Dispose()
+                $inStream.Dispose()
+            }
+            return
+        } catch [System.Net.WebException] {
+            $errResp = [System.Net.HttpWebResponse]$_.Exception.Response
+            if ($errResp) {
+                $code = [int]$errResp.StatusCode
+                $loc = $errResp.Headers["Location"]
+                $errResp.Close()
+                if ($code -ge 300 -and $code -lt 400 -and $loc) {
+                    $current = [Uri]::new($current, $loc)
+                    continue
+                }
+            }
+            throw
+        } finally {
+            if ($resp) { $resp.Close() }
+        }
+    }
+    throw "Too many redirects downloading $Url"
 }
 
 function Seed-Profiles([string]$SourceDir, [string]$TargetDataDir) {
@@ -101,6 +180,24 @@ function Create-StartMenuShortcut([string]$ExePath, [string]$IconPath) {
     Write-Host "[glassbox] Created Start Menu shortcut: $shortcutPath"
 }
 
+# Validate arguments and resolve full filesystem paths BEFORE creating any directories.
+if (-not $Local) {
+    if (-not $Repo) {
+        throw "Provide -Repo owner/glassbox (or set GLASSBOX_REPO), or pass -Local from a cloned repo."
+    }
+    Assert-ValidRepo $Repo
+    if ($Version -ne "latest") {
+        Assert-ValidTag $Version "-Version"
+        if ($Version -match "\A\d+\.\d+") {
+            $Version = "v$Version"
+        }
+    }
+}
+
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$DataDir = [System.IO.Path]::GetFullPath($DataDir)
+$defaultDataDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Glassbox"))
+
 Ensure-Dir $InstallDir
 Ensure-Dir $DataDir
 
@@ -128,16 +225,6 @@ if ($Local) {
     }
     Seed-Profiles (Join-Path $repoRoot "profiles") $DataDir
 } else {
-    if (-not $Repo) {
-        throw "Provide -Repo owner/glassbox (or set GLASSBOX_REPO), or pass -Local from a cloned repo."
-    }
-    if ($Repo -notmatch "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$") {
-        throw "Invalid -Repo '$Repo' (expected owner/repo)."
-    }
-    if ($Version -notmatch "^(latest|[A-Za-z0-9._+-]+)$") {
-        throw "Invalid -Version '$Version'."
-    }
-
     $resolvedVersion = if ($Version -eq "latest") {
         Resolve-LatestReleaseTag $Repo
     } else {
@@ -154,8 +241,8 @@ if ($Local) {
         $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
 
         Write-Host "[glassbox] Downloading $asset ($resolvedVersion) from $Repo..."
-        Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+        Download-HttpsFile "$baseUrl/$asset" $zipPath
+        Download-HttpsFile "$baseUrl/SHA256SUMS.txt" $sumsPath
 
         $expectedLine = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ("(?i)(?:^|\s)\*?" + [Regex]::Escape($asset) + "\s*$") } | Select-Object -First 1
         if (-not $expectedLine) {
@@ -187,6 +274,11 @@ if ($Local) {
 
 if (-not $NoPath) {
     Add-UserPath $InstallDir
+    if (-not $DataDir.Equals($defaultDataDir, [StringComparison]::OrdinalIgnoreCase)) {
+        [Environment]::SetEnvironmentVariable("GLASSBOX_HOME", $DataDir, "User")
+        $env:GLASSBOX_HOME = $DataDir
+        Write-Host "[glassbox] Set User GLASSBOX_HOME=$DataDir"
+    }
 }
 if (-not $NoShortcut) {
     Create-StartMenuShortcut (Join-Path $InstallDir "glassbox-gui.exe") (Join-Path $InstallDir "icon.ico")
@@ -198,3 +290,6 @@ Write-Host "  CLI:       $(Join-Path $InstallDir 'glassbox.exe')"
 Write-Host "  GUI:       $(Join-Path $InstallDir 'glassbox-gui.exe')"
 Write-Host "  Data dir:  $DataDir"
 Write-Host "  Run:       glassbox-gui   (or: glassbox audit -- node -v)"
+if (-not $NoPath) {
+    Write-Host "  Note:      Open a new terminal if 'glassbox' is not yet found on PATH."
+}

@@ -252,6 +252,9 @@ async fn start_ui_server_with_mode(
     port: u16,
     desktop_mode: bool,
 ) -> Result<UiServerHandle> {
+    if let Err(err) = crate::site::resume_pending_deletions(&root) {
+        eprintln!("[warn] Pending deletion cleanup failed on startup: {err:#}");
+    }
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     // Never embed the session token in `GET /` HTML in either desktop or browser mode:
     // desktop injects via WebView2 init script; browser receives it via `#token=` URL fragment.
@@ -1088,7 +1091,7 @@ async fn handle_http(
             let job_id = Uuid::new_v4().to_string();
             let job = UiJob {
                 id: job_id.clone(),
-                label: format!("Checking {app_name} v{version}"),
+                label: format!("Checking {app_name} {}", crate::version_label(&version)),
                 status: "running".to_string(),
                 message: "Running in an environment-isolated sandbox (temp profile/home; not an OS container)."
                     .to_string(),
@@ -1257,8 +1260,9 @@ async fn handle_http(
                 for vs in &spec.versions {
                     update_job(&bg_state, &bg_job_id, |j| {
                         j.message = format!(
-                            "Checking {} v{} in environment-isolated sandbox...",
-                            spec.name, vs.version
+                            "Checking {} {} in clean-room capture...",
+                            spec.name,
+                            crate::version_label(&vs.version)
                         );
                     });
                     let hook = make_live_hook(Arc::clone(&bg_state), bg_job_id.clone());
@@ -1298,7 +1302,10 @@ async fn handle_http(
                         Err(err) => {
                             update_job(&bg_state, &bg_job_id, |j| {
                                 j.status = "error".into();
-                                j.message = format!("v{} failed: {err}", vs.version);
+                                j.message = format!(
+                                    "{} failed: {err}",
+                                    crate::version_label(&vs.version)
+                                );
                             });
                             clear_job_cancel(&bg_state, &bg_job_id);
                             return;

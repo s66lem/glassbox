@@ -1,6 +1,6 @@
 use crate::capture::ca::CleanRoomCA;
 use crate::capture::process_map::ProcessAttributor;
-use crate::types::{CaptureRecord, ProcessAttribution};
+use crate::types::{CaptureOutcome, CaptureRecord, ProcessAttribution};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -740,11 +740,19 @@ fn parse_authority(authority: &str, default_port: u16) -> (String, u16) {
     if let Some((h, p)) = authority.rsplit_once(':') {
         if !h.contains(':') {
             if let Ok(port) = p.parse::<u16>() {
-                return (h.trim_end_matches('.').to_ascii_lowercase(), port);
+                // Preserve any trailing dot so upstream DNS resolution keeps absolute FQDN semantics;
+                // certificate SANs, SNI, and captured display hosts normalize trailing dots separately.
+                return (h.to_ascii_lowercase(), port);
             }
         }
     }
-    (authority.trim_end_matches('.').to_ascii_lowercase(), default_port)
+    (authority.to_ascii_lowercase(), default_port)
+}
+
+fn normalize_host_identity(host: &str) -> String {
+    host.trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -863,6 +871,7 @@ fn record_tunnel_error(
     port: u16,
     conn_proc: &ProcessAttribution,
     start: Instant,
+    outcome: CaptureOutcome,
     err_msg: String,
 ) {
     let scenario = state
@@ -870,7 +879,8 @@ fn record_tunnel_error(
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "default".to_string());
-    let authority = format_host_port(&host, port, 443);
+    let norm_host = normalize_host_identity(&host);
+    let authority = format_host_port(&norm_host, port, 443);
     push_record(
         state,
         CaptureRecord {
@@ -881,7 +891,7 @@ fn record_tunnel_error(
             protocol: "https".to_string(),
             method: "CONNECT".to_string(),
             url: format!("https://{authority}/"),
-            host,
+            host: norm_host,
             port,
             path: "/".to_string(),
             query: String::new(),
@@ -893,6 +903,7 @@ fn record_tunnel_error(
             response_body_bytes: None,
             duration_ms: start.elapsed().as_millis() as u64,
             process: conn_proc.clone(),
+            outcome: Some(outcome),
             error: Some(err_msg),
         },
     );
@@ -955,6 +966,7 @@ impl Drop for TunnelHandshakeGuard {
                 self.port,
                 &self.conn_proc,
                 self.start,
+                CaptureOutcome::InterruptedConnect,
                 "TLS handshake interrupted during proxy shutdown".to_string(),
             );
             self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -970,17 +982,18 @@ async fn serve_https_tunnel(
     state: Arc<ProxyState>,
 ) -> Result<()> {
     let start = Instant::now();
+    let cert_host = normalize_host_identity(&connect_host);
     let captured_sni: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let server_cfg = state
         .ca
-        .server_config(connect_host.clone(), Arc::clone(&captured_sni));
+        .server_config(cert_host.clone(), Arc::clone(&captured_sni));
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
     // Only count active TLS handshake in `in_flight` (never idle keep-alive tunnel time).
     // Guard records shutdown interruption distinctly from TLS pinning rejection if aborted.
     let mut hs_guard = TunnelHandshakeGuard::new(
         Arc::clone(&state),
-        connect_host.clone(),
+        cert_host.clone(),
         Arc::clone(&captured_sni),
         port,
         Arc::clone(&conn_proc),
@@ -1003,13 +1016,14 @@ async fn serve_https_tunnel(
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
-                .unwrap_or(connect_host);
+                .unwrap_or(cert_host);
             record_tunnel_error(
                 &state,
                 sni_or_host,
                 port,
                 &conn_proc,
                 start,
+                CaptureOutcome::TlsBlocked,
                 format!("TLS handshake failed (likely TLS pinning or untrusted CA): {err}"),
             );
             return Err(err.into());
@@ -1019,24 +1033,27 @@ async fn serve_https_tunnel(
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
-                .unwrap_or(connect_host);
+                .unwrap_or(cert_host);
             record_tunnel_error(
                 &state,
                 sni_or_host,
                 port,
                 &conn_proc,
                 start,
+                CaptureOutcome::TlsBlocked,
                 "TLS handshake failed (timed out after 10s)".to_string(),
             );
             return Ok(());
         }
     };
 
-    let sni_host = captured_sni
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_else(|| connect_host.clone());
+    let sni_host = normalize_host_identity(
+        &captured_sni
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or(cert_host),
+    );
     let target = TunnelTarget {
         connect_host,
         sni_host: sni_host.clone(),
@@ -1097,6 +1114,7 @@ async fn serve_https_tunnel(
             port,
             &proc_for_err,
             start,
+            CaptureOutcome::TlsBlocked,
             format!("Post-TLS protocol error ({negotiated_protocol}): {err}"),
         );
     }
@@ -1109,6 +1127,7 @@ struct RequestRecordGuard {
     state: Arc<ProxyState>,
     record: Option<CaptureRecord>,
     prefix_omitted: bool,
+    request_body_captured: bool,
     req_start: Instant,
     in_flight_active: bool,
 }
@@ -1120,6 +1139,7 @@ impl RequestRecordGuard {
             state,
             record: None,
             prefix_omitted: false,
+            request_body_captured: false,
             req_start,
             in_flight_active: true,
         }
@@ -1133,6 +1153,10 @@ impl RequestRecordGuard {
         self.prefix_omitted = true;
     }
 
+    fn mark_request_body_captured(&mut self) {
+        self.request_body_captured = true;
+    }
+
     fn record_mut(&mut self) -> Option<&mut CaptureRecord> {
         self.record.as_mut()
     }
@@ -1140,6 +1164,13 @@ impl RequestRecordGuard {
     fn finish_now(&mut self) {
         if let Some(mut rec) = self.record.take() {
             rec.duration_ms = self.req_start.elapsed().as_millis() as u64;
+            if rec.outcome.is_none() {
+                rec.outcome = Some(if self.request_body_captured && !self.prefix_omitted {
+                    CaptureOutcome::Inspected
+                } else {
+                    CaptureOutcome::UploadFailed
+                });
+            }
             push_record_with_omission(&self.state, rec, self.prefix_omitted);
         }
     }
@@ -1160,6 +1191,13 @@ impl Drop for RequestRecordGuard {
                     "Downstream client disconnected during request"
                 };
                 rec.error = Some(error.to_string());
+            }
+            if rec.outcome.is_none() {
+                rec.outcome = Some(if self.request_body_captured && !self.prefix_omitted {
+                    CaptureOutcome::Inspected
+                } else {
+                    CaptureOutcome::UploadFailed
+                });
             }
             push_record_with_omission(&self.state, rec, self.prefix_omitted);
         }
@@ -1347,15 +1385,16 @@ async fn forward_and_capture(
     }) else {
         return plain_response(StatusCode::BAD_REQUEST, "Invalid request authority");
     };
-    let display_host = authority
+    let raw_authority_host = authority
         .host()
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
+    let display_host = normalize_host_identity(&raw_authority_host);
     let port = authority.port_u16().unwrap_or(default_port);
     // The request authority describes the HTTP target, while CONNECT and SNI
     // still determine where the established tunnel dials and verifies TLS.
     let target = tunnel_target.unwrap_or_else(|| TunnelTarget {
-        connect_host: display_host.clone(),
+        connect_host: raw_authority_host,
         sni_host: display_host.clone(),
         port,
     });
@@ -1410,6 +1449,7 @@ async fn forward_and_capture(
         response_body_bytes: None,
         duration_ms: 0,
         process: (*conn_proc).clone(),
+        outcome: None,
         error: None,
     });
 
@@ -1426,6 +1466,7 @@ async fn forward_and_capture(
             Ok(v) => v,
             Err(err_msg) => {
                 if let Some(rec) = guard.record_mut() {
+                    rec.outcome = Some(CaptureOutcome::UploadFailed);
                     rec.error = Some(err_msg.clone());
                 }
                 guard.finish_now();
@@ -1442,12 +1483,17 @@ async fn forward_and_capture(
 
     if prefix_omitted {
         guard.mark_prefix_omitted();
+    } else {
+        guard.mark_request_body_captured();
     }
     if let Some(rec) = guard.record_mut() {
         rec.request_body_bytes = total_req_bytes;
         rec.request_body_base64 = b64_body;
         if prefix_omitted {
+            rec.outcome = Some(CaptureOutcome::UploadFailed);
             rec.error = Some("Capture prefix memory budget exhausted; request payload omitted".to_string());
+        } else {
+            rec.outcome = Some(CaptureOutcome::Inspected);
         }
     }
 
@@ -1493,6 +1539,7 @@ async fn forward_and_capture(
                 }
                 if let Some(rec) = guard.record_mut() {
                     rec.response_body_bytes = Some(0);
+                    rec.outcome = Some(CaptureOutcome::UnexpectedUpgrade);
                     rec.error = Some("Unexpected 101 Switching Protocols from upstream".to_string());
                 }
                 guard.finish_now();

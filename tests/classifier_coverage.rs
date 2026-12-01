@@ -395,6 +395,7 @@ fn report_for<const N: usize>(
             name: None,
             source: "unknown".into(),
         },
+        outcome: None,
         error: None,
     };
     let manifest = CaptureManifest {

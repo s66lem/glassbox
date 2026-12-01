@@ -693,7 +693,7 @@
         </div>
         <div class="sb-scroll" id="sidebar-list"></div>
         <div class="sb-footer">
-          <span>Clean-room sandbox</span>
+          <span>Clean-room capture</span>
           <button type="button" class="sb-shortcut-btn" id="btn-shortcuts" title="Keyboard shortcuts (?)">Shortcuts</button>
         </div>
       </aside>
@@ -895,13 +895,17 @@
       }
       return "—";
     }
+    function verLabel(v) {
+      const s = String(v ?? "");
+      if (!s) return "";
+      if (s.toLowerCase() === "local") return "(local)";
+      return /^v/i.test(s) ? s : `v${s}`;
+    }
     function diffScorePillHtml(d) {
       if (d.verdict === "inconclusive" || typeof d.fromScore !== "number" || typeof d.toScore !== "number") return "";
       const delta = typeof d.scoreDelta === "number" ? d.scoreDelta : (d.toScore - d.fromScore);
-      if (delta === 0 && (d.verdict === "improved" || d.verdict === "privacy_regression" || d.verdict === "notable_increase")) {
-        return "";
-      }
-      const cls = delta > 0 ? "score-a" : (delta < 0 ? "score-f" : "score-na");
+      if (delta === 0) return "";
+      const cls = delta > 0 ? "score-a" : "score-f";
       const sign = delta > 0 ? `+${delta}` : `${delta}`;
       return `<span class="score-pill ${cls}" title="Privacy score change">${d.fromScore} → ${d.toScore} (${sign})</span>`;
     }
@@ -1002,9 +1006,9 @@
     }
     function diffTitleHtml(d) {
       if (isCrossAppDiff(d)) {
-        return `<span class="row-title">${esc(diffFromName(d))} <span class="mono" style="color:var(--text-muted);">v${esc(d.fromVersion)}</span> → ${esc(d.appName)} <span class="mono" style="color:var(--text-muted);">v${esc(d.toVersion)}</span></span>`;
+        return `<span class="row-title">${esc(diffFromName(d))} <span class="mono" style="color:var(--text-muted);">${esc(verLabel(d.fromVersion))}</span> → ${esc(d.appName)} <span class="mono" style="color:var(--text-muted);">${esc(verLabel(d.toVersion))}</span></span>`;
       }
-      return `<span class="row-title">${esc(d.appName)}</span><span class="mono" style="color:var(--text-muted);">v${esc(d.fromVersion)} → v${esc(d.toVersion)}</span>`;
+      return `<span class="row-title">${esc(d.appName)}</span><span class="mono" style="color:var(--text-muted);">${esc(verLabel(d.fromVersion))} → ${esc(verLabel(d.toVersion))}</span>`;
     }
     function findDiff(fromSlug, fromV, toSlug, toV) {
       return state.diffs.find((x) => diffFromSlug(x) === fromSlug && x.fromVersion === fromV && x.appSlug === toSlug && x.toVersion === toV);
@@ -1208,7 +1212,7 @@
         ? `${ns.privacyScore}/100${ns.privacyGrade ? ` (${md(ns.privacyGrade)})` : ""}${ns.scoreProvisional ? " (provisional)" : ""}`
         : "Withheld (incomplete or failed capture)";
       const lines = [
-        `# Glassbox: ${md(r.appName)} v${md(r.version)}`,
+        `# Glassbox: ${md(r.appName)} ${md(verLabel(r.version))}`,
         ``, `**Privacy score:** ${scoreLine}`,
         ``, md(ns.caughtLine || ns.gradeLabel || r.summary.telemetryStatus),
         ``, md(ns.bottomLine),
@@ -1240,51 +1244,78 @@
       setTimeout(() => URL.revokeObjectURL(href), 1000);
     }
 
-    function requestToCurl(rec) {
-      // Single-quoted POSIX shell arguments (bash/zsh) keep captured values literal.
+    function requestToCurl(rec, shell = "sh") {
       const clean = (v) => String(v || "").replace(/[\r\n\0]/g, "");
-      const quote = (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
-      const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-token|x-[a-z0-9-]+-token|api-key|access-token|refresh-token|client-secret|private-key|password)$/i;
+      const quote = shell === "pwsh"
+        ? (value) => "'" + clean(value).replace(/'/g, "''") + "'"
+        : (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
+      const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-goog-api-key|x-datadog-api-key|dd-api-key|x-token|x-[a-z0-9-]+-(?:token|key|secret)|api-key|apikey|access-token|refresh-token|client-secret|private-key|password|token|jwt|dsn)$/i;
       const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
-      const bodySecretKey = /"(?:password|passwd|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|apikey|private[_-]?key|jwt|token|authorization|dsn|sentry[_-]?key)"\s*:\s*"[^"]{4,}"/i;
+      const urlUserinfoRe = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@?#]*:[^/\s@?#]+|[^/\s@:?#]+)@/i;
+      const urlSecretParamRe = /([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sentry[-_]?(?:key|secret)|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential))=)[^&\s#]{4,}/gi;
+      const bodySecretJsonRe = /"(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[_-]?key|access[_-]?key|private[_-]?key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|authorization|dsn)"\s*:\s*"[^"]{4,}"/i;
+      const bodySecretFormRe = /(?:^|[&\s])(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)=[^&\s]{4,}/i;
+      const bodySecretMultipartRe = /name="(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)"/i;
       const redactUrl = (u) => clean(u)
-        .replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/i, "$1<REDACTED>@")
-        .replace(/([?&#](?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sentry[-_]?(?:key|secret)|sig|signature)=)[^&\s#]{4,}/gi, "$1<REDACTED>");
+        .replace(new RegExp(urlUserinfoRe.source, "gi"), "$1<REDACTED>@")
+        .replace(urlSecretParamRe, "$1<REDACTED>")
+        .replace(new RegExp(secretValue.source, "gi"), "<REDACTED>");
+      const hasSecretText = (txt) => Boolean(txt) && (
+        secretValue.test(txt)
+        || bodySecretJsonRe.test(txt)
+        || bodySecretFormRe.test(txt)
+        || bodySecretMultipartRe.test(txt)
+        || urlUserinfoRe.test(txt)
+        || new RegExp(urlSecretParamRe.source, "i").test(txt)
+      );
       const framing = /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i;
       const method = /^[A-Z0-9!#$%&'*+.^_`|~-]+$/i.test(clean(rec.method)) ? clean(rec.method) : "GET";
       const safeUrl = redactUrl(rec.url);
       const safeBody = clean(rec.requestBodyBase64);
-      let bodyHasSecret = false;
+      let bodyOmitReason = "";
       if (safeBody) {
-        try {
-          const decoded = atob(safeBody);
-          if (secretValue.test(decoded) || bodySecretKey.test(decoded)) bodyHasSecret = true;
-        } catch {}
+        const isCompressed = (rec.encodings || []).some((e) => e && e !== "identity");
+        const decodedStr = rec.decodedBody != null ? JSON.stringify(rec.decodedBody) : "";
+        let rawStr = "";
+        try { rawStr = atob(safeBody); } catch {}
+        if (hasSecretText(decodedStr) || hasSecretText(rawStr)) {
+          bodyOmitReason = "contains credentials";
+        } else if (rec.format === "binary" || (isCompressed && !decodedStr)) {
+          bodyOmitReason = "uninspected binary/compressed payload";
+        }
       }
-      const args = ["curl -q --globoff --proto '=http,https'", `--request ${quote(method)}`];
+      const curlBin = shell === "pwsh" ? "curl.exe" : "curl";
+      const args = [`${curlBin} -q --globoff --proto ${quote("=http,https")}`, `--request ${quote(method)}`];
       for (const [name, value] of Object.entries(rec.headers || {})) {
         if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || framing.test(name) || /[\r\n\0]/.test(value)) continue;
         const valStr = /^referer$/i.test(name) ? redactUrl(value) : String(value);
-        const isSecret = secretHeader.test(name) || secretValue.test(valStr);
+        const isSecret = secretHeader.test(name) || secretValue.test(valStr) || urlUserinfoRe.test(valStr);
         const header = isSecret ? `${name}: <REDACTED>` : valStr ? `${name}: ${valStr}` : `${name};`;
         args.push(`--header ${quote(header)}`);
       }
-      if (safeBody && !bodyHasSecret) args.push("--data-binary @-");
+      const includeBody = Boolean(safeBody && !bodyOmitReason);
+      if (includeBody) {
+        args.push(shell === "pwsh" ? '--data-binary "@$tmp"' : "--data-binary @-");
+      }
       args.push(`--url ${quote(safeUrl)}`);
       const command = args.join(" ");
-      if (safeBody && bodyHasSecret) {
-        return `# POSIX sh (bash/zsh) — request body omitted because it contains credentials\n${command}`;
+      const shellNote = shell === "pwsh" ? "# PowerShell" : "# POSIX sh (bash/zsh)";
+      if (safeBody && bodyOmitReason) {
+        return `${shellNote} — request body omitted (${bodyOmitReason})\n${command}`;
       }
-      if (safeBody) {
-        return `# POSIX sh (bash/zsh)\nprintf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
+      if (includeBody) {
+        if (shell === "pwsh") {
+          return `${shellNote}\n$tmp = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(${quote(safeBody)})); ${command} } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }`;
+        }
+        return `${shellNote}\nprintf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
       }
-      return rec.requestBytes > 0 ? `# Request body unavailable in the capture\n${command}` : command;
+      return rec.requestBytes > 0 ? `${shellNote} — request body unavailable in the capture\n${command}` : command;
     }
 
     function diffToMarkdown(d) {
       const title = isCrossAppDiff(d)
-        ? `${diffFromName(d)} v${d.fromVersion} -> ${d.appName} v${d.toVersion}`
-        : `${d.appName} (${d.fromVersion} -> ${d.toVersion})`;
+        ? `${diffFromName(d)} ${verLabel(d.fromVersion)} -> ${d.appName} ${verLabel(d.toVersion)}`
+        : `${d.appName} (${verLabel(d.fromVersion)} -> ${verLabel(d.toVersion)})`;
       return [
         `# Glassbox Diff: ${title}`,
         ``,
@@ -1305,7 +1336,7 @@
       const reqSeq = ++drawerLoadSeq;
       state.drawerOpener = document.activeElement;
       state.drawerOpen = true;
-      state.drawerTitle = `${slug} v${version} — Captured Packets`;
+      state.drawerTitle = `${slug} ${verLabel(version)} — Captured Packets`;
       state.drawerFilter = filter || "";
       state.drawerRecords = [];
       setModalBackdropInert(true);
@@ -1352,7 +1383,8 @@
               <code style="color:var(--text);font-weight:600;">${esc(rec.method)} ${esc(rec.host)}${esc(rec.path)}</code>
               <div class="actions">
                 <span class="tag ${rec.error ? "tag-concerning" : "tag-info"}">${rec.error ? "error" : (rec.status || "ok")}</span>
-                <button type="button" class="btn-secondary" data-copy-curl="${i}" title="Copy a POSIX shell command with sensitive headers redacted">Copy curl</button>
+                <button type="button" class="btn-secondary" data-copy-curl="${i}" data-shell="sh" title="Copy a POSIX sh (bash/zsh) curl command with credentials redacted">Copy curl (sh)</button>
+                <button type="button" class="btn-secondary" data-copy-curl="${i}" data-shell="pwsh" title="Copy a PowerShell curl.exe command with credentials redacted">Copy curl (pwsh)</button>
               </div>
             </div>
             <div class="sub mono" style="font-size:11.5px;margin-top:6px;">
@@ -1375,7 +1407,10 @@
       const closeBtn = document.getElementById("drawer-close");
       closeBtn.onclick = closeDrawer;
       host.querySelectorAll("[data-copy-curl]").forEach((button) => {
-        button.onclick = () => copyText(requestToCurl(filtered[Number(button.dataset.copyCurl)]), "curl");
+        button.onclick = () => {
+          const shell = button.dataset.shell || "sh";
+          copyText(requestToCurl(filtered[Number(button.dataset.copyCurl)], shell), shell === "pwsh" ? "PowerShell curl" : "curl");
+        };
       });
       document.getElementById("drawer-bg").onclick = (e) => { if (e.target.id === "drawer-bg") closeDrawer(); };
       const clr = document.getElementById("drawer-clear");
@@ -1406,7 +1441,7 @@
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span class="dot ${levelDot(ns.gradeLevel)}"></span>
               <span class="row-title">${esc(g.name)}</span>
-              <span class="mono" style="color:var(--text-muted);">v${esc(latest.version)}</span>
+              <span class="mono" style="color:var(--text-muted);">${esc(verLabel(latest.version))}</span>
               ${g.versions.length > 1 ? `<span style="color:var(--text-muted);font-size:11.5px;">· ${g.versions.length} versions</span>` : ""}
             </div>
             <div class="row-desc">${esc(ns.caughtLine || ns.bottomLine || "")}</div>
@@ -1435,7 +1470,7 @@
 
       const techRows = state.reports.length ? state.reports.map((r) => `
         <tr class="clickable-row" tabindex="0" role="link" data-open-report="${reportDataAttr(r.appSlug, r.version)}" ${appFilterAttrs(r, verdicts)}>
-          <td><strong>${esc(r.appName)}</strong> <span class="mono" style="color:var(--text-muted);">v${esc(r.version)}</span></td>
+          <td><strong>${esc(r.appName)}</strong> <span class="mono" style="color:var(--text-muted);">${esc(verLabel(r.version))}</span></td>
           <td class="num">${scorePillHtml(r.normalSummary, false)}</td>
           <td style="color:var(--text-secondary);">${esc(r.appKind)}</td>
           <td><span class="tag ${healthTag(r.health)}">${esc(r.health)}</span></td>
@@ -1460,7 +1495,7 @@
         <div class="filters">
           <input type="search" id="app-search" placeholder="Filter apps, domains, verdicts..." aria-label="Filter apps, domains, and verdicts" aria-keyshortcuts="/">
           <div class="grade-filters" role="group" aria-label="Privacy grade">
-            ${["All", "A", "B", "C", "D", "F"].map((grade) => `<button type="button" class="grade-filter" data-filter-grade="${grade === "All" ? "" : grade}" aria-pressed="${grade === "All"}">${grade}</button>`).join("")}
+            ${["All", "A", "B", "C", "D", "F", "—"].map((grade) => `<button type="button" class="grade-filter" data-filter-grade="${grade === "All" ? "" : grade}" aria-pressed="${grade === "All"}"${grade === "—" ? ' aria-label="No grade"' : ""}>${grade}</button>`).join("")}
           </div>
         </div>
 
@@ -1533,7 +1568,7 @@
       );
 
       const verTabs = allVersions.length > 1 ? `<div class="ver-tabs">${allVersions.map((v) => `
-        <button class="ver-tab ${v.version === r.version ? "active" : ""}" data-open-report="${reportDataAttr(v.appSlug, v.version)}">v${esc(v.version)}</button>`).join("")}</div>` : "";
+        <button class="ver-tab ${v.version === r.version ? "active" : ""}" data-open-report="${reportDataAttr(v.appSlug, v.version)}">${esc(verLabel(v.version))}</button>`).join("")}</div>` : "";
 
       const normalWho = r.disclosures.length ? r.disclosures.map((d) => `
         <div class="list-row" ${searchAttr("report-match", [d.host, d.vendor, d.category, plainCategory(d.category), d.fields, d.summary, d.plainSummary])}>
@@ -1569,7 +1604,7 @@
                 <span class="dot ${verdictDot(d.verdict)}"></span>
                 ${isCrossAppDiff(d)
                   ? diffTitleHtml(d)
-                  : `<span class="row-title mono">v${esc(d.fromVersion)} → v${esc(d.toVersion)}</span>`}
+                  : `<span class="row-title mono">${esc(verLabel(d.fromVersion))} → ${esc(verLabel(d.toVersion))}</span>`}
               </div>
               <div class="row-desc view-normal">${esc(d.plainHeadline || d.headline)}</div>
               <div class="row-desc view-tech">${esc(d.headline)}</div>
@@ -1639,7 +1674,7 @@
           <div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h1>${esc(r.appName)}</h1>
-              <span class="mono" style="color:var(--text-secondary);">v${esc(r.version)}</span>
+              <span class="mono" style="color:var(--text-secondary);">${esc(verLabel(r.version))}</span>
               ${scorePillHtml(ns, true)}
               <span class="tag ${levelTag(ns.gradeLevel)} view-normal"><span class="dot ${levelDot(ns.gradeLevel)}"></span>${esc(ns.gradeLabel)}</span>
               <span class="tag ${healthTag(r.health)} view-tech">health: ${esc(r.health)}</span>
@@ -1761,8 +1796,8 @@
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h1>${cross ? `${esc(fName)} → ${esc(d.appName)}` : esc(d.appName)}</h1>
               <span class="mono" style="color:var(--text-secondary);">
-                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(fSlug, d.fromVersion)}">${cross ? `${esc(fName)} ` : ""}v${esc(d.fromVersion)}</span> →
-                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(d.appSlug, d.toVersion)}">${cross ? `${esc(d.appName)} ` : ""}v${esc(d.toVersion)}</span>
+                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(fSlug, d.fromVersion)}">${cross ? `${esc(fName)} ` : ""}${esc(verLabel(d.fromVersion))}</span> →
+                <span class="link" tabindex="0" role="link" data-open-report="${reportDataAttr(d.appSlug, d.toVersion)}">${cross ? `${esc(d.appName)} ` : ""}${esc(verLabel(d.toVersion))}</span>
               </span>
               ${diffScorePillHtml(d)}
               <span class="tag ${verdictTag(d.verdict)} view-normal"><span class="dot ${verdictDot(d.verdict)}"></span>${esc(plainVerdict(d.verdict))}</span>
@@ -1821,7 +1856,7 @@
           <div>
             <div class="row-title">${esc(p.name)}</div>
             <div class="row-desc">${esc(p.description)}</div>
-            <div class="mono" style="color:var(--text-muted);font-size:11px;margin-top:4px;">${(p.versions||[]).map((v)=>"v"+esc(v.version)).join(" · ")}</div>
+            <div class="mono" style="color:var(--text-muted);font-size:11px;margin-top:4px;">${(p.versions||[]).map((v)=>esc(verLabel(v.version))).join(" · ")}</div>
           </div>
           <button class="btn-secondary" data-run-profile="${esc(p.file)}">Run profile</button>
         </div>`).join("") : `<div class="list-row"><div class="row-desc">No profiles in <code>profiles/</code>.</div></div>`;
@@ -1879,7 +1914,7 @@
       if (state.reports.length < 2) {
         return `<div class="callout"><div class="callout-title">Need at least 2 snapshots</div><div class="callout-body">Check another app or version first.</div></div>`;
       }
-      const opts = state.reports.map((r) => `<option value="${reportDataAttr(r.appSlug, r.version)}">${esc(r.appName)} v${esc(r.version)}</option>`).join("");
+      const opts = state.reports.map((r) => `<option value="${reportDataAttr(r.appSlug, r.version)}">${esc(r.appName)} ${esc(verLabel(r.version))}</option>`).join("");
       return `
         <div class="page-header">
           <div>
@@ -1905,11 +1940,11 @@
       const el = document.getElementById("tb-crumb");
       if (route.page === "report") {
         const r = state.reports.find((x) => x.appSlug === route.slug && x.version === route.version);
-        el.textContent = r ? `${r.appName} v${r.version}` : route.slug;
+        el.textContent = r ? `${r.appName} ${verLabel(r.version)}` : route.slug;
       } else if (route.page === "diff") {
         el.textContent = route.fromSlug !== route.toSlug
-          ? `${route.fromSlug} v${route.fromVersion} → ${route.toSlug} v${route.toVersion}`
-          : `${route.toSlug}  v${route.fromVersion} → v${route.toVersion}`;
+          ? `${route.fromSlug} ${verLabel(route.fromVersion)} → ${route.toSlug} ${verLabel(route.toVersion)}`
+          : `${route.toSlug}  ${verLabel(route.fromVersion)} → ${verLabel(route.toVersion)}`;
       } else if (route.page === "diffs") {
         el.textContent = "Version Diffs";
       } else if (route.page === "audit") {
@@ -2160,13 +2195,19 @@
     }
 
     let shortcutsOpen = false;
+    let shortcutsOpener = null;
     function closeShortcutsModal() {
       if (!shortcutsOpen) return;
       shortcutsOpen = false;
       document.getElementById("modal-host").innerHTML = "";
       if (!state.drawerOpen) setModalBackdropInert(false);
+      if (shortcutsOpener && shortcutsOpener.isConnected && typeof shortcutsOpener.focus === "function") {
+        shortcutsOpener.focus();
+      }
+      shortcutsOpener = null;
     }
     function openShortcutsModal() {
+      shortcutsOpener = document.activeElement;
       shortcutsOpen = true;
       setModalBackdropInert(true);
       const host = document.getElementById("modal-host");

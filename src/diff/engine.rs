@@ -1,9 +1,25 @@
 use crate::types::{
-    DiffVerdict, DomainDiffSection, EndpointDiffSection, FieldDiffSection, FieldTypeChange,
-    NormalizedField, RunHealth, TelemetryReport, VersionDiff, VolumeDiffSection,
+    DiffVerdict, DomainDiffSection, EndpointDiffSection, FieldDiffSection, FieldRiskCategory,
+    FieldTypeChange, NormalizedField, RunHealth, TelemetryReport, VersionDiff, VolumeDiffSection,
 };
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn sensitivity_rank(cat: FieldRiskCategory) -> u8 {
+    match cat {
+        FieldRiskCategory::UserIdentity => 6,
+        FieldRiskCategory::DeviceFingerprint => 5,
+        FieldRiskCategory::SessionTracking => 4,
+        FieldRiskCategory::UsageBehavior => 3,
+        FieldRiskCategory::EnvironmentContext => 2,
+        FieldRiskCategory::NetworkMetadata => 1,
+        FieldRiskCategory::Other => 0,
+    }
+}
 
 fn pct_delta(from: usize, to: usize) -> Option<f64> {
     if from == 0 {
@@ -22,29 +38,39 @@ fn collect_parity_issues(
     to_report: &TelemetryReport,
 ) -> Vec<String> {
     let mut issues = Vec::new();
+    let from_lbl = crate::version_label(&from_report.version);
+    let to_lbl = crate::version_label(&to_report.version);
     if from_report.health != RunHealth::Ok {
         for n in &from_report.health_notes {
-            issues.push(format!("v{}: {n}", from_report.version));
+            issues.push(format!("{from_lbl}: {n}"));
         }
         if from_report.health_notes.is_empty() {
             issues.push(format!(
-                "v{} did not complete cleanly (health: {}).",
-                from_report.version,
+                "{from_lbl} did not complete cleanly (health: {}).",
                 from_report.health.as_str()
             ));
         }
+    } else if !from_report.tls_blocked_hosts.is_empty() {
+        issues.push(format!(
+            "{from_lbl} had {} TLS-blocked host(s); payloads could not be fully inspected.",
+            from_report.tls_blocked_hosts.len()
+        ));
     }
     if to_report.health != RunHealth::Ok {
         for n in &to_report.health_notes {
-            issues.push(format!("v{}: {n}", to_report.version));
+            issues.push(format!("{to_lbl}: {n}"));
         }
         if to_report.health_notes.is_empty() {
             issues.push(format!(
-                "v{} did not complete cleanly (health: {}).",
-                to_report.version,
+                "{to_lbl} did not complete cleanly (health: {}).",
                 to_report.health.as_str()
             ));
         }
+    } else if !to_report.tls_blocked_hosts.is_empty() {
+        issues.push(format!(
+            "{to_lbl} had {} TLS-blocked host(s); payloads could not be fully inspected.",
+            to_report.tls_blocked_hosts.len()
+        ));
     }
 
     let from_names: BTreeSet<&str> = from_report
@@ -59,8 +85,7 @@ fn collect_parity_issues(
         .collect();
     if from_names != to_names {
         issues.push(format!(
-            "Scenario sets differ between v{} and v{}.",
-            from_report.version, to_report.version
+            "Scenario sets differ between {from_lbl} and {to_lbl}."
         ));
     }
     issues
@@ -70,33 +95,33 @@ pub fn diff_telemetry_reports(
     from_report: &TelemetryReport,
     to_report: &TelemetryReport,
 ) -> VersionDiff {
-    let from_domains: BTreeMap<&str, _> = from_report
+    let from_domains: BTreeMap<String, _> = from_report
         .domains
         .iter()
-        .map(|d| (d.host.as_str(), d))
+        .map(|d| (normalize_host(&d.host), d))
         .collect();
-    let to_domains: BTreeMap<&str, _> = to_report
+    let to_domains: BTreeMap<String, _> = to_report
         .domains
         .iter()
-        .map(|d| (d.host.as_str(), d))
+        .map(|d| (normalize_host(&d.host), d))
         .collect();
 
     let added_domains: Vec<_> = to_report
         .domains
         .iter()
-        .filter(|d| !from_domains.contains_key(d.host.as_str()))
+        .filter(|d| !from_domains.contains_key(&normalize_host(&d.host)))
         .cloned()
         .collect();
     let removed_domains: Vec<_> = from_report
         .domains
         .iter()
-        .filter(|d| !to_domains.contains_key(d.host.as_str()))
+        .filter(|d| !to_domains.contains_key(&normalize_host(&d.host)))
         .cloned()
         .collect();
     let unchanged_domains_count = to_report
         .domains
         .iter()
-        .filter(|d| from_domains.contains_key(d.host.as_str()))
+        .filter(|d| from_domains.contains_key(&normalize_host(&d.host)))
         .count();
 
     let from_endpoints: BTreeMap<&str, _> = from_report
@@ -149,6 +174,8 @@ pub fn diff_telemetry_reports(
 
     let mut type_changed = Vec::new();
     let mut sensitive_host_expansions: Vec<(String, Vec<String>)> = Vec::new();
+    let mut sensitive_category_escalations: Vec<(String, FieldRiskCategory, FieldRiskCategory)> =
+        Vec::new();
     for (k, to_f) in &to_fields {
         if let Some(from_f) = from_fields.get(k) {
             if from_f.types != to_f.types {
@@ -159,16 +186,25 @@ pub fn diff_telemetry_reports(
                     category: to_f.category,
                 });
             }
+            if to_f.category.is_high_sensitivity()
+                && sensitivity_rank(to_f.category) > sensitivity_rank(from_f.category)
+            {
+                sensitive_category_escalations.push((
+                    to_f.path.clone(),
+                    from_f.category,
+                    to_f.category,
+                ));
+            }
             if to_f.category.is_high_sensitivity() {
                 let from_hosts: BTreeSet<String> = from_f
                     .hosts
                     .iter()
-                    .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .map(|h| normalize_host(h))
                     .collect();
                 let new_hosts: Vec<String> = to_f
                     .hosts
                     .iter()
-                    .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .map(|h| normalize_host(h))
                     .filter(|h| !from_hosts.contains(h))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
@@ -221,6 +257,7 @@ pub fn diff_telemetry_reports(
     } else if !new_telemetry_domains.is_empty()
         || !added_sensitive_fields.is_empty()
         || !sensitive_host_expansions.is_empty()
+        || !sensitive_category_escalations.is_empty()
     {
         DiffVerdict::PrivacyRegression
     } else if !added_domains.is_empty() || cadence_spike || added_fields.len() >= 3 {
@@ -228,6 +265,7 @@ pub fn diff_telemetry_reports(
     } else if added_domains.is_empty()
         && added_fields.is_empty()
         && sensitive_host_expansions.is_empty()
+        && sensitive_category_escalations.is_empty()
         && (!removed_telemetry_domains.is_empty()
             || !removed_sensitive_fields.is_empty()
             || !removed_domains.is_empty()
@@ -241,6 +279,7 @@ pub fn diff_telemetry_reports(
         && removed_fields.is_empty()
         && type_changed.is_empty()
         && sensitive_host_expansions.is_empty()
+        && sensitive_category_escalations.is_empty()
         && request_delta == 0
     {
         DiffVerdict::Unchanged
@@ -257,6 +296,24 @@ pub fn diff_telemetry_reports(
         }
         plain_highlights.push(
             "One of the versions did not finish running properly during testing, so comparing them could be misleading."
+                .to_string(),
+        );
+    }
+
+    if !sensitive_category_escalations.is_empty() {
+        let details = sensitive_category_escalations
+            .iter()
+            .take(5)
+            .map(|(path, from_c, to_c)| {
+                format!("`{path}` ({} -> {})", from_c.as_str(), to_c.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        highlights.push(format!(
+            "Existing fields escalated to higher-sensitivity data: {details}."
+        ));
+        plain_highlights.push(
+            "Existing outbound fields started carrying more sensitive personal or tracking data."
                 .to_string(),
         );
     }
@@ -436,6 +493,8 @@ pub fn diff_telemetry_reports(
         });
     }
 
+    let from_lbl = crate::version_label(&from_report.version);
+    let to_lbl = crate::version_label(&to_report.version);
     let (headline, plain_headline) = match verdict {
         DiffVerdict::Inconclusive => (
             format!(
@@ -443,8 +502,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "We couldn't fairly compare v{} and v{} because one of the tests hit an error.",
-                from_report.version, to_report.version
+                "We couldn't fairly compare {from_lbl} and {to_lbl} because one of the tests hit an error."
             ),
         ),
         DiffVerdict::Clean => (
@@ -453,8 +511,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "Both v{} and v{} stayed completely quiet with zero outbound data.",
-                from_report.version, to_report.version
+                "Both {from_lbl} and {to_lbl} stayed completely quiet with zero outbound data."
             ),
         ),
         DiffVerdict::Unchanged => (
@@ -463,8 +520,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "Nothing changed between v{} and v{} — it sends the same data as before.",
-                from_report.version, to_report.version
+                "Nothing changed between {from_lbl} and {to_lbl} — it sends the same data as before."
             ),
         ),
         DiffVerdict::Improved => (
@@ -473,8 +529,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "Good news: v{} sends less data or phones home less often than v{}.",
-                to_report.version, from_report.version
+                "Good news: {to_lbl} sends less data or phones home less often than {from_lbl}."
             ),
         ),
         DiffVerdict::MinorChange => (
@@ -483,8 +538,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "Only minor diagnostic tweaks between v{} and v{}.",
-                from_report.version, to_report.version
+                "Only minor diagnostic tweaks between {from_lbl} and {to_lbl}."
             ),
         ),
         DiffVerdict::NotableIncrease => (
@@ -493,8 +547,7 @@ pub fn diff_telemetry_reports(
                 from_report.version, to_report.version
             ),
             format!(
-                "Heads up: v{} sends noticeably more data than v{}.",
-                to_report.version, from_report.version
+                "Heads up: {to_lbl} sends noticeably more data than {from_lbl}."
             ),
         ),
         DiffVerdict::PrivacyRegression => (
@@ -503,8 +556,7 @@ pub fn diff_telemetry_reports(
                 to_report.version
             ),
             format!(
-                "Watch out: v{} started sending new tracking or device-identifying info compared to v{}.",
-                to_report.version, from_report.version
+                "Watch out: {to_lbl} started sending new tracking or device-identifying info compared to {from_lbl}."
             ),
         ),
     };

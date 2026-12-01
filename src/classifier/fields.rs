@@ -20,14 +20,17 @@ fn uuid_re() -> &'static Regex {
     })
 }
 
-fn email_re() -> &'static Regex {
+pub(crate) fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    // Require an alphabetic TLD (2..=24) so npm/SDK package versions like `lodash@4.17.21`
-    // or `sentry.javascript.node@7.100.0` are never misclassified as user emails.
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$").unwrap())
+    // Match standalone or embedded emails (e.g. `Jane <jane@example.com>`, `mailto:jane@example.com`),
+    // while requiring an alphabetic TLD (2..=24) so package versions like `lodash@4.17.21` never match.
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s<:\x22'(\[,;=])([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24})(?:$|[\s>:\x22'\)\],;])")
+            .unwrap()
+    })
 }
 
-fn home_path_re() -> &'static Regex {
+pub(crate) fn home_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?i)(?:/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:[/\\]Users[/\\][^/\\\s]+)").unwrap()
@@ -126,26 +129,38 @@ pub fn classify_field(
     samples: &[String],
     max_entropy: f64,
 ) -> FieldClassification {
-    if is_credential_path(field_path) || samples.iter().any(|sample| is_redacted_sample(sample)) {
+    classify_field_with_signals(field_path, samples, max_entropy, false, false, false)
+}
+
+pub(crate) fn classify_field_with_signals(
+    field_path: &str,
+    samples: &[String],
+    max_entropy: f64,
+    saw_credential: bool,
+    saw_email: bool,
+    saw_home_path: bool,
+) -> FieldClassification {
+    if is_credential_path(field_path)
+        || saw_credential
+        || samples.iter().any(|sample| is_redacted_sample(sample))
+    {
         return FieldClassification {
             category: FieldRiskCategory::UserIdentity,
             reason: "Transmits authentication credentials or a secret",
         };
     }
 
-    for s in samples {
-        if email_re().is_match(s) {
-            return FieldClassification {
-                category: FieldRiskCategory::UserIdentity,
-                reason: "Value matches an email address pattern",
-            };
-        }
-        if home_path_re().is_match(s) {
-            return FieldClassification {
-                category: FieldRiskCategory::UserIdentity,
-                reason: "Value contains a local user home directory path",
-            };
-        }
+    if saw_email || samples.iter().any(|s| email_re().is_match(s)) {
+        return FieldClassification {
+            category: FieldRiskCategory::UserIdentity,
+            reason: "Value matches an email address pattern",
+        };
+    }
+    if saw_home_path || samples.iter().any(|s| home_path_re().is_match(s)) {
+        return FieldClassification {
+            category: FieldRiskCategory::UserIdentity,
+            reason: "Value contains a local user home directory path",
+        };
     }
 
     let rules = compiled_field_rules();

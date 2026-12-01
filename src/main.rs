@@ -7,7 +7,9 @@ use glassbox::policy::{evaluate_policy, load_policy, PrivacyPolicy};
 use glassbox::sarif::write_sarif;
 use glassbox::site::{
     build_static_site, load_deduplicated_reports_lenient, publish_diff, publish_report,
+    resume_pending_deletions,
 };
+use glassbox::version_label;
 use glassbox::types::{
     CaptureManifest, CaptureRecord, DiffVerdict, RunHealth, TargetKind, TargetProfile,
     TargetScenarioSpec, TargetVersionSpec, TelemetryReport,
@@ -46,7 +48,53 @@ struct ReportOptions {
     sarif: Option<PathBuf>,
 }
 
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
+        let f = File::open(p).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid handle for the duration of the call, `info` is stack-allocated.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
+        if ok != 0 {
+            Some((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        } else {
+            None
+        }
+    }
+
+    match (file_id(a), file_id(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 fn same_target_path(a: &Path, b: &Path) -> bool {
+    if same_file_identity(a, b) {
+        return true;
+    }
     let normalize = |p: &Path| -> PathBuf {
         if let Ok(canon) = fs::canonicalize(p) {
             return canon;
@@ -109,6 +157,18 @@ impl ReportOptions {
         evaluation
     }
 
+    fn ensure_sarif_does_not_collide(&self, report_path: &Path) -> Result<()> {
+        if let Some(path) = &self.sarif {
+            if same_target_path(path, report_path) {
+                bail!(
+                    "Refusing to overwrite saved report JSON with --sarif at {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn write_sarif_if_requested(
         &self,
         report: &TelemetryReport,
@@ -117,12 +177,7 @@ impl ReportOptions {
     ) -> Result<()> {
         if let Some(path) = &self.sarif {
             if let Some(report_path) = saved_report_path {
-                if same_target_path(path, report_path) {
-                    bail!(
-                        "Refusing to overwrite saved report JSON with --sarif at {}",
-                        path.display()
-                    );
-                }
+                self.ensure_sarif_does_not_collide(report_path)?;
             }
             write_sarif(path, report, evaluation)?;
             println!("[sarif] Wrote {}", display_out_path(path));
@@ -210,13 +265,19 @@ fn read_records_jsonl_streaming(path: &Path) -> Result<Vec<CaptureRecord>> {
         .with_context(|| format!("Failed to open records file {}", path.display()))?;
     let reader = BufReader::new(file);
     let mut records = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = line.with_context(|| {
+            format!("Failed to read line {line_no} of records file {}", path.display())
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        records.push(serde_json::from_str::<CaptureRecord>(trimmed)?);
+        let rec = serde_json::from_str::<CaptureRecord>(trimmed).with_context(|| {
+            format!("Invalid JSON on line {line_no} of records file {}", path.display())
+        })?;
+        records.push(rec);
     }
     Ok(records)
 }
@@ -228,16 +289,6 @@ fn display_out_path(path: &Path) -> String {
         }
     }
     path.display().to_string()
-}
-
-fn format_version_label(version: &str) -> String {
-    if version.eq_ignore_ascii_case("local") {
-        "(local)".to_string()
-    } else if version.starts_with('v') || version.starts_with('V') {
-        version.to_string()
-    } else {
-        format!("v{version}")
-    }
 }
 
 fn format_score_compact(report: &TelemetryReport) -> String {
@@ -258,7 +309,7 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
     println!(
         "[decode] {} {} [health={}]: {} reqs, {} domains ({} telemetry), {} fields -> {}",
         report.app_name,
-        format_version_label(&report.version),
+        version_label(&report.version),
         report.health.as_str(),
         report.summary.total_requests,
         report.summary.unique_domains,
@@ -298,8 +349,8 @@ fn save_diff(
     println!(
         "[diff] {} {} -> {}: verdict={} (+{}/-{} fields) -> {}",
         diff.app_name,
-        diff.from_version,
-        diff.to_version,
+        version_label(&diff.from_version),
+        version_label(&diff.to_version),
         diff.verdict.as_str(),
         diff.fields.added.len(),
         diff.fields.removed.len(),
@@ -375,7 +426,7 @@ fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
         .max(3);
     let ver_w = reports
         .iter()
-        .map(|r| r.version.chars().count())
+        .map(|r| version_label(&r.version).chars().count())
         .max()
         .unwrap_or(7)
         .max(7);
@@ -402,10 +453,11 @@ fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
     );
     for r in &reports {
         let score_str = format_score_compact(r);
+        let ver_str = version_label(&r.version);
         println!(
             "{:<app_w$}  {:<ver_w$}  {:<score_w$}  {:<health_w$}  {:>7}  {}",
             r.app_name,
-            r.version,
+            ver_str,
             score_str,
             r.health.as_str(),
             r.summary.unique_domains,
@@ -416,6 +468,9 @@ fn cmd_list(root: &Path, as_json: bool) -> Result<()> {
 }
 
 fn cmd_build_site(root: &Path) -> Result<()> {
+    if let Err(err) = resume_pending_deletions(root) {
+        eprintln!("[warn] Pending deletion cleanup failed: {err:#}");
+    }
     let (pages, index_path) = build_static_site(
         &root.join("data").join("reports"),
         &root.join("data").join("diffs"),
@@ -521,7 +576,14 @@ async fn main() -> Result<()> {
             let app_name = name.unwrap_or(inferred_name);
             let slug = safe_path_segment(&app_name.to_ascii_lowercase().replace(' ', "-"));
 
-            let capped_hold_ms = hold_ms.map(|h| h.min(300_000));
+            let capped_hold_ms = hold_ms.map(|h| {
+                if h > 300_000 {
+                    eprintln!("[warn] --hold-ms capped at 300000 ms (5 minutes)");
+                    300_000
+                } else {
+                    h
+                }
+            });
             let profile = TargetProfile {
                 slug,
                 name: app_name,
@@ -562,10 +624,16 @@ async fn main() -> Result<()> {
             println!(
                 "\n=== Auditing {} {} ===",
                 profile.name,
-                format_version_label(&profile.versions[0].version)
+                version_label(&profile.versions[0].version)
             );
             let cap = run_clean_room_capture(&profile, &profile.versions[0], &captures_dir).await?;
             let report = build_telemetry_report(&cap.manifest, &cap.records);
+            let expected_report_path = root
+                .join("data")
+                .join("reports")
+                .join(safe_path_segment(&report.app_slug))
+                .join(format!("{}.json", safe_path_segment(&report.version)));
+            report_options.ensure_sarif_does_not_collide(&expected_report_path)?;
             let saved_report_path = save_report(&root, &report)?;
             let evaluation = report_options.evaluate(&report, policy.as_ref());
             report_options.write_sarif_if_requested(
@@ -584,10 +652,10 @@ async fn main() -> Result<()> {
             cmd_list(&root, json)?;
         }
         Commands::RunProfile { profile } => {
-            let spec: TargetProfile = serde_json::from_str(
-                &fs::read_to_string(&profile)
-                    .with_context(|| format!("Failed to read profile {}", profile.display()))?,
-            )?;
+            let raw_profile = fs::read_to_string(&profile)
+                .with_context(|| format!("Failed to read profile {}", profile.display()))?;
+            let spec: TargetProfile = serde_json::from_str(&raw_profile)
+                .with_context(|| format!("Failed to parse profile JSON {}", profile.display()))?;
             let captures_dir = root.join("data").join("captures");
             let mut reports = Vec::with_capacity(spec.versions.len());
 
@@ -595,7 +663,7 @@ async fn main() -> Result<()> {
                 println!(
                     "\n=== Capturing {} {} ===",
                     spec.name,
-                    format_version_label(&version_spec.version)
+                    version_label(&version_spec.version)
                 );
                 let cap = run_clean_room_capture(&spec, version_spec, &captures_dir).await?;
                 println!(
@@ -620,8 +688,10 @@ async fn main() -> Result<()> {
             report_options,
         } => {
             let policy = report_options.load_policy()?;
-            let mf: CaptureManifest =
-                serde_json::from_reader(BufReader::new(File::open(&manifest)?))?;
+            let mf_file = File::open(&manifest)
+                .with_context(|| format!("Failed to open manifest {}", manifest.display()))?;
+            let mf: CaptureManifest = serde_json::from_reader(BufReader::new(mf_file))
+                .with_context(|| format!("Failed to parse manifest JSON {}", manifest.display()))?;
             let safe_records_file = Path::new(&mf.records_file)
                 .file_name()
                 .ok_or_else(|| anyhow::anyhow!("Invalid recordsFile in manifest"))?;
@@ -631,6 +701,12 @@ async fn main() -> Result<()> {
                 .join(safe_records_file);
             let records = read_records_jsonl_streaming(&records_path)?;
             let report = build_telemetry_report(&mf, &records);
+            let expected_report_path = root
+                .join("data")
+                .join("reports")
+                .join(safe_path_segment(&report.app_slug))
+                .join(format!("{}.json", safe_path_segment(&report.version)));
+            report_options.ensure_sarif_does_not_collide(&expected_report_path)?;
             let saved_report_path = save_report(&root, &report)?;
             let evaluation = report_options.evaluate(&report, policy.as_ref());
             report_options.write_sarif_if_requested(

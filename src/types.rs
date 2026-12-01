@@ -39,6 +39,16 @@ pub struct ProcessAttribution {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureOutcome {
+    Inspected,
+    TlsBlocked,
+    InterruptedConnect,
+    UploadFailed,
+    UnexpectedUpgrade,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureRecord {
@@ -64,6 +74,8 @@ pub struct CaptureRecord {
     pub response_body_bytes: Option<usize>,
     pub duration_ms: u64,
     pub process: ProcessAttribution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<CaptureOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

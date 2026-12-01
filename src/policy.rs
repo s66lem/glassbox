@@ -38,20 +38,39 @@ impl PrivacyPolicy {
                 if norm.contains("://")
                     || norm.contains('/')
                     || norm.contains(':')
+                    || norm.contains('?')
+                    || norm.contains('#')
+                    || norm.contains('@')
                     || norm.chars().any(char::is_whitespace)
                 {
                     anyhow::bail!(
-                        "{field} pattern \"{pat}\" must be a bare hostname or \"*.example.com\" (no scheme, path, or port)"
+                        "{field} pattern \"{pat}\" must be a bare hostname or \"*.example.com\" (no scheme, path, query, or port)"
                     );
                 }
-                if let Some(rest) = norm.strip_prefix("*.") {
-                    if rest.is_empty() || rest.contains('*') || rest.starts_with('.') {
+                let host_part = if let Some(rest) = norm.strip_prefix("*.") {
+                    if rest.is_empty() || rest.contains('*') {
                         anyhow::bail!("{field} contains invalid wildcard pattern \"{pat}\"");
                     }
+                    rest
                 } else if norm.contains('*') {
                     anyhow::bail!(
                         "{field} contains unsupported wildcard pattern \"{pat}\" (use exact host or \"*.example.com\")"
                     );
+                } else {
+                    norm.as_str()
+                };
+                if host_part.starts_with('.')
+                    || host_part.contains("..")
+                    || host_part.split('.').any(|label| {
+                        label.is_empty()
+                            || label.starts_with('-')
+                            || label.ends_with('-')
+                            || !label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+                {
+                    anyhow::bail!("{field} contains invalid hostname pattern \"{pat}\"");
                 }
             }
         }
@@ -146,10 +165,17 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
             violations.push(item);
         }
     }
-    if policy.deny_provisional && report.normal_summary.score_provisional {
+    if policy.deny_provisional
+        && (report.normal_summary.score_provisional
+            || report.normal_summary.privacy_score.is_none())
+    {
         violations.push(violation(
             "denyProvisional",
-            "Privacy score is provisional due to incomplete or TLS-blocked capture",
+            if report.normal_summary.privacy_score.is_none() {
+                "Privacy score was withheld due to failed or uninspectable capture"
+            } else {
+                "Privacy score is provisional due to incomplete or TLS-blocked capture"
+            },
         ));
     }
     if policy.deny_telemetry_domains && report.summary.telemetry_domains > 0 {

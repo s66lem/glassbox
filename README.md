@@ -42,7 +42,7 @@ Prebuilt release archives (`glassbox` + `glassbox-gui` + starter profiles) are v
 irm https://github.com/s66lem/glassbox/releases/latest/download/install.ps1 | iex
 ```
 
-**macOS / Linux** — installs to `~/.local/bin`:
+**macOS / Linux** — installs to `~/.local/bin` (pass flags after `sh -s --`, e.g. `--version v0.2.2`):
 
 ```bash
 curl -fsSL https://github.com/s66lem/glassbox/releases/latest/download/install.sh | sh

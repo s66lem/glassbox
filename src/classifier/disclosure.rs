@@ -1,9 +1,9 @@
 use crate::classifier::domains::classify_domain;
-use crate::classifier::fields::classify_field;
+use crate::classifier::fields::classify_field_with_signals;
 use crate::decoder::normalizer::{extract_fields_from_value, extract_informative_headers};
 use crate::decoder::payload::{decode_query_string, decode_request_body};
 use crate::types::{
-    CaptureManifest, CaptureRecord, DisclosureItem, DomainCategory, DomainSummary,
+    CaptureManifest, CaptureOutcome, CaptureRecord, DisclosureItem, DomainCategory, DomainSummary,
     EndpointSummary, FieldRiskCategory, NormalBucket, NormalSummary, NormalizedField,
     PayloadEncoding, PayloadFormat, ReportSummary, RunHealth, ScenarioRunSummary, TelemetryReport,
     TelemetryStatus,
@@ -19,6 +19,9 @@ struct FieldAcc {
     occurrences: usize,
     samples: Vec<String>,
     max_entropy: f64,
+    saw_credential: bool,
+    saw_email: bool,
+    saw_home_path: bool,
     hosts: BTreeSet<String>,
     endpoints: BTreeSet<String>,
 }
@@ -244,8 +247,13 @@ fn is_capture_upload_error(err: Option<&str>) -> bool {
     err.map(|e| {
         e.contains("Failed to read request body")
             || e.contains("Request body exceeded")
+            || e.contains("Request body read timed out")
+            || e.contains("Request body capacity exceeded")
             || e.contains("Request interrupted during shutdown")
+            || e.contains("Interrupted during proxy shutdown")
+            || e.contains("Downstream client disconnected during request")
             || e.contains("Proxy request body memory budget")
+            || e.contains("Capture prefix memory budget exhausted")
             || e.contains("Timed out reading request body")
             || e.contains("Unexpected 101 Switching Protocols")
     })
@@ -783,19 +791,35 @@ pub fn build_telemetry_report(
     for rec in records {
         // Count shutdown-interrupted CONNECT handshakes BEFORE endpoint/domain aggregation so
         // an incomplete handshake never pollutes telemetry status or contacted-domain totals.
-        if is_interrupted_connect(rec) {
+        let outcome = rec.outcome.unwrap_or_else(|| {
+            if is_interrupted_connect(rec) {
+                CaptureOutcome::InterruptedConnect
+            } else if is_tls_block_error(rec.error.as_deref()) {
+                CaptureOutcome::TlsBlocked
+            } else if is_capture_upload_error(rec.error.as_deref()) {
+                CaptureOutcome::UploadFailed
+            } else {
+                CaptureOutcome::Inspected
+            }
+        });
+        if outcome == CaptureOutcome::InterruptedConnect {
             interrupted_connects += 1;
             continue;
         }
         let host_key = normalize_host_key(&rec.host);
-        if is_tls_block_error(rec.error.as_deref()) {
-            blocked_requests += 1;
-            tls_blocked_set.insert(host_key.clone());
-        } else if is_capture_upload_error(rec.error.as_deref()) {
-            failed_uploads += 1;
-        } else {
-            inspected_requests += 1;
-            inspected_hosts.insert(host_key.clone());
+        match outcome {
+            CaptureOutcome::TlsBlocked => {
+                blocked_requests += 1;
+                tls_blocked_set.insert(host_key.clone());
+            }
+            CaptureOutcome::UploadFailed | CaptureOutcome::UnexpectedUpgrade => {
+                failed_uploads += 1;
+            }
+            CaptureOutcome::Inspected => {
+                inspected_requests += 1;
+                inspected_hosts.insert(host_key.clone());
+            }
+            CaptureOutcome::InterruptedConnect => unreachable!(),
         }
         let endpoint_key = format!("{} {}://{}{}", rec.method, rec.protocol, host_key, rec.path);
         let raw_body = if rec.request_body_base64.is_empty() {
@@ -870,6 +894,9 @@ pub fn build_telemetry_report(
                 occurrences: 0,
                 samples: Vec::new(),
                 max_entropy: 0.0,
+                saw_credential: false,
+                saw_email: false,
+                saw_home_path: false,
                 hosts: BTreeSet::new(),
                 endpoints: BTreeSet::new(),
             });
@@ -879,6 +906,9 @@ pub fn build_telemetry_report(
             if obs.entropy > acc.max_entropy {
                 acc.max_entropy = obs.entropy;
             }
+            acc.saw_credential |= obs.saw_credential;
+            acc.saw_email |= obs.saw_email;
+            acc.saw_home_path |= obs.saw_home_path;
             acc.hosts.insert(host_key.clone());
             acc.endpoints.insert(endpoint_key.clone());
             ep.fields.insert(obs.path.clone());
@@ -889,7 +919,14 @@ pub fn build_telemetry_report(
     let mut fields: Vec<NormalizedField> = field_map
         .into_values()
         .map(|acc| {
-            let cls = classify_field(&acc.path, &acc.samples, acc.max_entropy);
+            let cls = classify_field_with_signals(
+                &acc.path,
+                &acc.samples,
+                acc.max_entropy,
+                acc.saw_credential,
+                acc.saw_email,
+                acc.saw_home_path,
+            );
             NormalizedField {
                 path: acc.path,
                 source: acc.source.to_string(),
@@ -1106,6 +1143,7 @@ pub fn build_telemetry_report(
 /// Fails closed if the score was withheld (failed or uninspectable capture) or falls below `min_score`.
 pub fn enforce_min_score(report: &TelemetryReport, min_score: u8) -> anyhow::Result<()> {
     let ns = &report.normal_summary;
+    let ver = crate::version_label(&report.version);
     match ns.privacy_score {
         None => {
             let reason = ns
@@ -1114,9 +1152,8 @@ pub fn enforce_min_score(report: &TelemetryReport, min_score: u8) -> anyhow::Res
                 .map(String::as_str)
                 .unwrap_or("capture did not produce an inspectable privacy score");
             anyhow::bail!(
-                "Privacy score gate failed for {} v{}: score withheld ({reason}); required >= {min_score}/100",
+                "Privacy score gate failed for {} {ver}: score withheld ({reason}); required >= {min_score}/100",
                 report.app_name,
-                report.version
             );
         }
         Some(score) if score < min_score => {
@@ -1127,9 +1164,8 @@ pub fn enforce_min_score(report: &TelemetryReport, min_score: u8) -> anyhow::Res
                 format!(" [{}]", ns.score_breakdown.join("; "))
             };
             anyhow::bail!(
-                "Privacy score gate failed for {} v{}: got {score}{star}/100 ({}) < required {min_score}/100{reasons}",
+                "Privacy score gate failed for {} {ver}: got {score}{star}/100 ({}) < required {min_score}/100{reasons}",
                 report.app_name,
-                report.version,
                 ns.privacy_grade
             );
         }

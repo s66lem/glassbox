@@ -3,7 +3,8 @@
 #
 # Usage:
 #   Local repo install:  ./scripts/install.sh --local [--rebuild]
-#   GitHub Release:      ./scripts/install.sh --repo owner/glassbox [--version v0.2.1]
+#   GitHub Release:      ./scripts/install.sh --repo owner/glassbox [--version v0.2.2]
+#   Piped with flags:    curl -fsSL .../install.sh | sh -s -- --version v0.2.2
 set -eu
 
 LOCAL=0
@@ -22,9 +23,67 @@ case "$(uname -s)" in
 esac
 DATA_DIR="${GLASSBOX_HOME:-$DEFAULT_DATA_DIR}"
 
+print_help() {
+  cat <<'EOF'
+Install Glassbox (glassbox + glassbox-gui) on macOS or Linux without root.
+
+Usage:
+  Local repo install:  ./scripts/install.sh --local [--rebuild]
+  GitHub Release:      ./scripts/install.sh [--repo owner/glassbox] [--version v0.2.2]
+  Piped with flags:    curl -fsSL https://github.com/s66lem/glassbox/releases/latest/download/install.sh | sh -s -- --version v0.2.2
+
+Options:
+  --local              Install from a local repo clone (target/release)
+  --rebuild            Force cargo build --release --bins (with --local)
+  --repo OWNER/REPO    GitHub repository slug (default: s66lem/glassbox)
+  --version TAG        Release tag or "latest" (default: latest)
+  --install-dir DIR    Binary install directory (default: ~/.local/bin)
+  --data-dir DIR       Glassbox data directory (sets GLASSBOX_HOME hint)
+  -h, --help           Show this help message
+EOF
+}
+
 require_arg() {
   if [ "$2" -lt 2 ]; then
     echo "Missing value for $1" >&2
+    exit 1
+  fi
+}
+
+validate_single_line() {
+  val="$1"
+  label="$2"
+  case "$val" in
+    *"
+"*)
+      echo "Invalid $label: newlines are not allowed." >&2
+      exit 1
+      ;;
+  esac
+}
+
+validate_repo() {
+  validate_single_line "$1" "--repo"
+  if ! printf '%s\n' "$1" | awk 'NR==1 && $0 ~ /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/ { ok=1 } END { exit !(ok && NR==1) }'; then
+    echo "Invalid --repo '$1' (expected owner/repo)." >&2
+    exit 1
+  fi
+  owner="${1%%/*}"
+  name="${1#*/}"
+  if [ "$owner" = "." ] || [ "$owner" = ".." ] || [ "$name" = "." ] || [ "$name" = ".." ]; then
+    echo "Invalid --repo '$1' (path segments '.' and '..' are not allowed)." >&2
+    exit 1
+  fi
+}
+
+validate_tag() {
+  validate_single_line "$1" "$2"
+  if [ "$1" = "." ] || [ "$1" = ".." ]; then
+    echo "Invalid $2 '$1'." >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$1" | awk 'NR==1 && $0 ~ /^[A-Za-z0-9._+-]+$/ { ok=1 } END { exit !(ok && NR==1) }'; then
+    echo "Invalid $2 '$1'." >&2
     exit 1
   fi
 }
@@ -38,7 +97,7 @@ while [ $# -gt 0 ]; do
     --install-dir) require_arg "$1" "$#"; INSTALL_DIR="$2"; shift 2 ;;
     --data-dir) require_arg "$1" "$#"; DATA_DIR="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+      print_help
       exit 0
       ;;
     *)
@@ -47,6 +106,21 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# Validate inputs before creating any directories.
+if [ "$LOCAL" -ne 1 ]; then
+  if [ -z "$REPO" ]; then
+    echo "Pass --repo owner/glassbox (or set GLASSBOX_REPO), or use --local inside a cloned repo." >&2
+    exit 1
+  fi
+  validate_repo "$REPO"
+  if [ "$VERSION" != "latest" ]; then
+    validate_tag "$VERSION" "--version"
+    case "$VERSION" in
+      [0-9]*.[0-9]*) VERSION="v$VERSION" ;;
+    esac
+  fi
+fi
 
 seed_profiles() {
   src="$1"
@@ -91,19 +165,6 @@ if [ "$LOCAL" -eq 1 ]; then
   fi
   seed_profiles "$REPO_ROOT/profiles"
 else
-  if [ -z "$REPO" ]; then
-    echo "Pass --repo owner/glassbox (or set GLASSBOX_REPO), or use --local inside a cloned repo." >&2
-    exit 1
-  fi
-  if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
-    echo "Invalid --repo '$REPO' (expected owner/repo)." >&2
-    exit 1
-  fi
-  if ! printf '%s' "$VERSION" | grep -Eq '^(latest|[A-Za-z0-9._+-]+)$'; then
-    echo "Invalid --version '$VERSION'." >&2
-    exit 1
-  fi
-
   OS="$(uname -s)"
   ARCH="$(uname -m)"
   case "$OS:$ARCH" in
@@ -111,19 +172,27 @@ else
     Darwin:x86_64)               TARGET="x86_64-apple-darwin" ;;
     Linux:x86_64)                TARGET="x86_64-unknown-linux-gnu" ;;
     *)
-      echo "No prebuilt archive for $OS/$ARCH. Build from source with: cargo install --path ." >&2
+      echo "No prebuilt archive for $OS/$ARCH. Build from source with: cargo install --git https://github.com/$REPO" >&2
       exit 1
       ;;
   esac
 
   RESOLVED_VERSION="$VERSION"
   if [ "$VERSION" = "latest" ]; then
-    FINAL_URL="$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
-    RESOLVED_VERSION="${FINAL_URL##*/}"
-    if [ -z "$RESOLVED_VERSION" ] || [ "$RESOLVED_VERSION" = "latest" ]; then
-      echo "Failed to resolve latest release tag for $REPO" >&2
-      exit 1
-    fi
+    FINAL_URL="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
+    EXPECTED_PREFIX="https://github.com/$REPO/releases/tag/"
+    case "$FINAL_URL" in
+      "$EXPECTED_PREFIX"*)
+        RESOLVED_VERSION="${FINAL_URL#"$EXPECTED_PREFIX"}"
+        RESOLVED_VERSION="${RESOLVED_VERSION%%\?*}"
+        RESOLVED_VERSION="${RESOLVED_VERSION%%\#*}"
+        ;;
+      *)
+        echo "Failed to resolve latest release tag for $REPO (unexpected URL: $FINAL_URL)" >&2
+        exit 1
+        ;;
+    esac
+    validate_tag "$RESOLVED_VERSION" "resolved release tag"
   fi
 
   ASSET="glassbox-${TARGET}.tar.gz"
@@ -133,8 +202,8 @@ else
   trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
   echo "[glassbox] Downloading $ASSET ($RESOLVED_VERSION) from $REPO..."
-  curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET"
-  curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
 
   EXPECTED="$(awk -v f="$ASSET" '{sub(/\r$/, "")} $2 == f || $2 == ("*" f) {print $1; exit}' "$TMP_DIR/SHA256SUMS.txt")"
   if [ -z "$EXPECTED" ]; then
@@ -174,3 +243,9 @@ case ":$PATH:" in
     echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
+
+if [ "$DATA_DIR" != "$DEFAULT_DATA_DIR" ]; then
+  echo ""
+  echo "To use your custom data directory by default, export GLASSBOX_HOME:"
+  echo "  export GLASSBOX_HOME=\"$DATA_DIR\""
+fi

@@ -175,6 +175,7 @@ fn sample_record(host: &str, path: &str, body: serde_json::Value) -> CaptureReco
             name: Some("demo-ide".into()),
             source: "spawned_root".into(),
         },
+        outcome: None,
         error: None,
     }
 }

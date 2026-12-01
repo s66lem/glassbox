@@ -1,12 +1,17 @@
 use crate::capture::harness::safe_path_segment;
 use crate::classifier::domains::classify_domain;
 use crate::policy::PolicyEvaluation;
+use crate::site::atomic_write_file;
 use crate::types::{FieldRiskCategory, RunHealth, TelemetryReport};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fs, path::Path};
+use std::path::Path;
+
+fn normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
 
 const DISCLOSURE_RULES: [(FieldRiskCategory, &str, &str, &str); 4] = [
     (
@@ -51,7 +56,7 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
     let vendors: BTreeMap<_, _> = report
         .domains
         .iter()
-        .map(|domain| (domain.host.to_ascii_lowercase(), &domain.vendor))
+        .map(|domain| (normalize_host(&domain.host), &domain.vendor))
         .collect();
     let artifact_uri = format!(
         "data/reports/{}/{}.json",
@@ -127,7 +132,7 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
             }
             for host in &field.hosts {
                 paths_by_host
-                    .entry(Some(host.to_ascii_lowercase()))
+                    .entry(Some(normalize_host(host)))
                     .or_default()
                     .insert(&field.path);
             }
@@ -211,13 +216,7 @@ pub fn write_sarif(
     report: &TelemetryReport,
     policy_eval: Option<&PolicyEvaluation>,
 ) -> Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create SARIF directory {}", parent.display()))?;
-    }
     let bytes = serde_json::to_vec_pretty(&build_sarif_log(report, policy_eval))?;
-    fs::write(path, bytes).with_context(|| format!("Failed to write SARIF {}", path.display()))
+    atomic_write_file(path, &bytes)
+        .with_context(|| format!("Failed to write SARIF {}", path.display()))
 }

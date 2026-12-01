@@ -10,6 +10,9 @@ pub struct ExtractedFieldObservation {
     pub value_type: &'static str,
     pub sample: String,
     pub entropy: f64,
+    pub saw_credential: bool,
+    pub saw_email: bool,
+    pub saw_home_path: bool,
 }
 
 const INFORMATIVE_HEADERS: &[&str] = &[
@@ -114,7 +117,7 @@ const TOKEN_PREFIXES: &[&str] = &[
 pub(crate) fn is_credential_path(path: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|x[-_]?sentry[-_]?auth|x[-_]?[a-z0-9_-]*[-_]?(?:api[-_]?key|auth[-_]?token|access[-_]?token|token)|(?:client|api|webhook|app|signing|sentry|private)[-_]?(?:secret|key)|(?:access|refresh|auth|id|session|private|bearer|api|oauth|csrf)[-_]?token|api[-_]?key|secret|(?:user[-_]?)?pass(?:word|wd)|bearer|token|jwt|dsn)(\[\])*(\.|$)").unwrap()
+        Regex::new(r"(?i)(^|\.)(authorization|proxy[-_]authorization|cookie|set[-_]cookie|x[-_]?sentry[-_]?auth|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential)|x[-_]?[a-z0-9_-]*[-_]?(?:api[-_]?key|auth[-_]?token|access[-_]?token|token|secret|key|signature)|(?:[a-z0-9_-]*[-_])?(?:secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|dsn|passwd|password|jwt)|(?:access|refresh|auth|id|session|private|bearer|api|oauth|csrf|xsrf|github|gitlab|personal[-_]?access)[-_]?token|(?:client|api|webhook|app|signing|sentry|private|session|oauth|aws)[-_]?(?:secret|key)|bearer|token)(\[\])*(\.|$)").unwrap()
     })
     .is_match(path)
 }
@@ -171,11 +174,12 @@ fn looks_like_bearer_token(token: &str) -> bool {
 fn redact_url_secrets(raw: &str) -> Option<String> {
     static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
     let qre = QUERY_OR_FRAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)([?&#](?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|sentry[-_]?(?:key|secret))=)([^&\s#]{4,})").unwrap()
+        Regex::new(r"(?i)([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential)|sentry[-_]?(?:key|secret))=)([^&\s#]{4,})").unwrap()
     });
     static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
     let ure = USERINFO_RE.get_or_init(|| {
-        Regex::new(r"(?i)(https?://)([^/\s@:]+(?::[^/\s@]+)?)(@)").unwrap()
+        // Match HTTP(S), WS(S), DB/broker connection strings (postgres://, redis://:pass@, mongodb+srv://, amqp://, etc.).
+        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@?#]*:[^/\s@?#]+|[^/\s@:?#]+)(@)").unwrap()
     });
 
     let has_query = qre.is_match(raw);
@@ -200,13 +204,13 @@ fn redact_url_secrets(raw: &str) -> Option<String> {
 }
 
 fn credential_preview(raw: &str) -> Option<String> {
-    // 1. Auth scheme tokens (standalone or embedded mid-string), requiring realistic token charset
-    // so benign English phrases like "Basic Authentication" or "Bearer authentication failed" don't trip.
+    // 1. Auth scheme tokens (standalone or embedded mid-string), iterating ALL matches so benign
+    // prose like "Bearer authentication failed: Bearer <real-token>" cannot shadow a real token.
     static AUTH_RE: OnceLock<Regex> = OnceLock::new();
     let auth_re = AUTH_RE.get_or_init(|| {
         Regex::new(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})(?:$|\s|[,;)'\x22])").unwrap()
     });
-    if let Some(caps) = auth_re.captures(raw) {
+    for caps in auth_re.captures_iter(raw) {
         let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         if scheme.eq_ignore_ascii_case("bearer") && looks_like_bearer_token(token) {
@@ -238,20 +242,24 @@ fn credential_preview(raw: &str) -> Option<String> {
     redact_url_secrets(raw)
 }
 
-fn sample_value(path: &str, raw: &str, value_type: &str) -> (String, f64) {
+fn sample_value(path: &str, raw: &str, value_type: &str) -> (String, f64, bool, bool, bool) {
     let sensitive = is_credential_path(path);
     if !sensitive && value_type != "string" {
-        return (raw.to_string(), 0.0);
+        return (raw.to_string(), 0.0, false, false, false);
     }
     let entropy = shannon_entropy(raw);
+    let mut saw_credential = sensitive;
     let sample = if let Some(preview) = credential_preview(raw) {
+        saw_credential = true;
         preview
     } else if sensitive {
         REDACTED.to_string()
     } else {
         truncate_sample(raw)
     };
-    (sample, entropy)
+    let saw_email = !saw_credential && crate::classifier::fields::email_re().is_match(raw);
+    let saw_home_path = !saw_credential && crate::classifier::fields::home_path_re().is_match(raw);
+    (sample, entropy, saw_credential, saw_email, saw_home_path)
 }
 
 fn push_scalar(
@@ -261,13 +269,17 @@ fn push_scalar(
     value_type: &'static str,
     raw: &str,
 ) {
-    let (sample, entropy) = sample_value(path, raw, value_type);
+    let (sample, entropy, saw_credential, saw_email, saw_home_path) =
+        sample_value(path, raw, value_type);
     out.push(ExtractedFieldObservation {
         path: if path.is_empty() { "$value" } else { path }.to_string(),
         source,
         value_type,
         sample,
         entropy,
+        saw_credential,
+        saw_email,
+        saw_home_path,
     });
 }
 
@@ -423,6 +435,9 @@ pub fn extract_fields_from_value(
                     value_type: "empty_array",
                     sample: "[]".to_string(),
                     entropy: 0.0,
+                    saw_credential: false,
+                    saw_email: false,
+                    saw_home_path: false,
                 });
             } else {
                 let attributes = prefix.rsplit('.').next() == Some("attributes");
@@ -443,6 +458,9 @@ pub fn extract_fields_from_value(
                         value_type: "empty_object",
                         sample: "{}".to_string(),
                         entropy: 0.0,
+                        saw_credential: false,
+                        saw_email: false,
+                        saw_home_path: false,
                     });
                 }
             } else {
