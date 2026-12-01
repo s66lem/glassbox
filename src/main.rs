@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use glassbox::capture::harness::{run_clean_room_capture, safe_path_segment};
 use glassbox::classifier::disclosure::{build_telemetry_report, enforce_min_score};
 use glassbox::diff::engine::diff_telemetry_reports;
+use glassbox::policy::{evaluate_policy, load_policy, PrivacyPolicy};
+use glassbox::sarif::write_sarif;
 use glassbox::site::{
     build_static_site, load_deduplicated_reports, publish_diff, publish_report,
 };
@@ -29,6 +31,44 @@ struct Cli {
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct ReportOptions {
+    /// Enforce privacy guardrails from a JSON policy file
+    #[arg(long, value_name = "FILE")]
+    policy: Option<PathBuf>,
+    /// Export findings as SARIF 2.1.0
+    #[arg(long, value_name = "OUT")]
+    sarif: Option<PathBuf>,
+}
+
+impl ReportOptions {
+    fn load_policy(&self) -> Result<Option<PrivacyPolicy>> {
+        self.policy.as_deref().map(load_policy).transpose()
+    }
+
+    fn export_and_enforce(
+        &self,
+        report: &TelemetryReport,
+        policy: Option<&PrivacyPolicy>,
+    ) -> Result<()> {
+        let evaluation = policy.map(|policy| evaluate_policy(report, policy));
+        if let Some(path) = &self.sarif {
+            write_sarif(path, report, evaluation.as_ref())?;
+            println!("[sarif] Wrote {}", display_out_path(path));
+        }
+        if let Some(evaluation) = evaluation.filter(|evaluation| !evaluation.passed) {
+            for violation in &evaluation.violations {
+                eprintln!("[policy] {}: {}", violation.rule_id, violation.message);
+            }
+            bail!(
+                "Privacy policy gate failed ({} violation(s))",
+                evaluation.violations.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Subcommand)]
@@ -59,6 +99,8 @@ enum Commands {
         /// Fail with non-zero exit code if privacy score is withheld or below this threshold (0..=100)
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
         min_score: Option<u8>,
+        #[command(flatten)]
+        report_options: ReportOptions,
         /// Command and arguments to run inside the clean-room sandbox (pass after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -72,11 +114,21 @@ enum Commands {
     /// Run clean-room capture, payload decode, version diff, and static site build for a profile
     RunProfile { profile: PathBuf },
     /// Decode a capture manifest.json into a normalized TelemetryReport
-    Decode { manifest: PathBuf },
+    Decode {
+        manifest: PathBuf,
+        #[command(flatten)]
+        report_options: ReportOptions,
+    },
     /// Compute a v1 -> v2 privacy diff (JSON + Markdown report card)
     Diff {
         from_report: PathBuf,
         to_report: PathBuf,
+        /// Exit non-zero if the diff finds a privacy regression
+        #[arg(long)]
+        fail_on_regression: bool,
+        /// Exit non-zero if the captures cannot be compared conclusively
+        #[arg(long)]
+        fail_on_inconclusive: bool,
     },
     /// Rebuild the static HTML telemetry index in site/
     BuildSite,
@@ -154,7 +206,11 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
     Ok(out_path)
 }
 
-fn save_diff(root: &Path, from_report: &TelemetryReport, to_report: &TelemetryReport) -> Result<()> {
+fn save_diff(
+    root: &Path,
+    from_report: &TelemetryReport,
+    to_report: &TelemetryReport,
+) -> Result<DiffVerdict> {
     let diff = diff_telemetry_reports(from_report, to_report);
     let (_json_path, md_path) = publish_diff(root, &diff, false, None)?;
 
@@ -176,7 +232,7 @@ fn save_diff(root: &Path, from_report: &TelemetryReport, to_report: &TelemetryRe
         }
     }
     println!("  Plain English: {}", diff.plain_headline);
-    Ok(())
+    Ok(diff.verdict)
 }
 
 #[derive(Serialize)]
@@ -304,8 +360,10 @@ async fn main() -> Result<()> {
             electron,
             hold_ms,
             min_score,
+            report_options,
             cmd,
         } => {
+            let policy = report_options.load_policy()?;
             if cmd.is_empty() {
                 bail!("Provide a command to audit after `--`, e.g.: glassbox audit -- node -v");
             }
@@ -361,6 +419,7 @@ async fn main() -> Result<()> {
             let report = build_telemetry_report(&cap.manifest, &cap.records);
             save_report(&root, &report)?;
             cmd_build_site(&root)?;
+            report_options.export_and_enforce(&report, policy.as_ref())?;
             if let Some(threshold) = min_score {
                 enforce_min_score(&report, threshold)?;
             }
@@ -396,7 +455,11 @@ async fn main() -> Result<()> {
 
             cmd_build_site(&root)?;
         }
-        Commands::Decode { manifest } => {
+        Commands::Decode {
+            manifest,
+            report_options,
+        } => {
+            let policy = report_options.load_policy()?;
             let mf: CaptureManifest =
                 serde_json::from_reader(BufReader::new(File::open(&manifest)?))?;
             let safe_records_file = Path::new(&mf.records_file)
@@ -409,16 +472,27 @@ async fn main() -> Result<()> {
             let records = read_records_jsonl_streaming(&records_path)?;
             let report = build_telemetry_report(&mf, &records);
             save_report(&root, &report)?;
+            report_options.export_and_enforce(&report, policy.as_ref())?;
         }
         Commands::Diff {
             from_report,
             to_report,
+            fail_on_regression,
+            fail_on_inconclusive,
         } => {
             let from: TelemetryReport =
                 serde_json::from_reader(BufReader::new(File::open(&from_report)?))?;
             let to: TelemetryReport =
                 serde_json::from_reader(BufReader::new(File::open(&to_report)?))?;
-            save_diff(&root, &from, &to)?;
+            match save_diff(&root, &from, &to)? {
+                DiffVerdict::PrivacyRegression if fail_on_regression => {
+                    bail!("Diff gate failed (--fail-on-regression): privacy regression detected");
+                }
+                DiffVerdict::Inconclusive if fail_on_inconclusive => {
+                    bail!("Diff gate failed (--fail-on-inconclusive): captures could not be compared conclusively");
+                }
+                _ => {}
+            }
         }
         Commands::BuildSite => {
             cmd_build_site(&root)?;

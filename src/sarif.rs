@@ -1,0 +1,178 @@
+use crate::classifier::domains::classify_domain;
+use crate::policy::PolicyEvaluation;
+use crate::types::{FieldRiskCategory, RunHealth, TelemetryReport};
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fs, path::Path};
+
+const DISCLOSURE_RULES: [(FieldRiskCategory, &str, &str, &str); 4] = [
+    (
+        FieldRiskCategory::UserIdentity,
+        "GB001",
+        "User identity",
+        "error",
+    ),
+    (
+        FieldRiskCategory::DeviceFingerprint,
+        "GB002",
+        "Device fingerprint",
+        "error",
+    ),
+    (
+        FieldRiskCategory::SessionTracking,
+        "GB003",
+        "Session tracking",
+        "warning",
+    ),
+    (
+        FieldRiskCategory::UsageBehavior,
+        "GB004",
+        "Usage behavior",
+        "note",
+    ),
+];
+const TLS_BLOCKED_RULE: &str = "GB005";
+const HEALTH_RULE: &str = "GB006";
+const POLICY_RULE: &str = "GB010";
+
+pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEvaluation>) -> Value {
+    let mut rules: Vec<_> = DISCLOSURE_RULES.iter().map(|(_, id, name, _)| {
+        json!({"id": id, "shortDescription": {"text": format!("{name} disclosure")}})
+    }).collect();
+    rules.extend([
+        json!({"id": TLS_BLOCKED_RULE, "shortDescription": {"text": "TLS-blocked host"}}),
+        json!({"id": HEALTH_RULE, "shortDescription": {"text": "Capture health degraded or failed"}}),
+        json!({"id": POLICY_RULE, "shortDescription": {"text": "Policy violation"}}),
+    ]);
+
+    let vendors: BTreeMap<_, _> = report
+        .domains
+        .iter()
+        .map(|domain| (domain.host.to_ascii_lowercase(), &domain.vendor))
+        .collect();
+    let finding = |id: &str,
+                   level: &str,
+                   message: String,
+                   host: Option<&str>,
+                   mut properties: Value| {
+        if let Some(host) = host {
+            properties["host"] = json!(host);
+            properties["vendor"] = match vendors.get(host) {
+                Some(vendor) => json!(vendor),
+                None => json!(classify_domain(host).vendor),
+            };
+        }
+        let summary = &report.normal_summary;
+        properties["score"] = json!(summary.privacy_score);
+        properties["grade"] = json!(summary.privacy_grade);
+        properties["scoreProvisional"] = json!(summary.score_provisional);
+        json!({"ruleId": id, "level": level, "message": {"text": message}, "properties": properties})
+    };
+
+    let mut results = Vec::new();
+    for (category, id, name, level) in DISCLOSURE_RULES {
+        let mut paths_by_host = BTreeMap::<_, BTreeSet<_>>::new();
+        for field in report
+            .fields
+            .iter()
+            .filter(|field| field.category == category)
+        {
+            if field.hosts.is_empty() {
+                paths_by_host.entry(None).or_default().insert(&field.path);
+            }
+            for host in &field.hosts {
+                paths_by_host
+                    .entry(Some(host.to_ascii_lowercase()))
+                    .or_default()
+                    .insert(&field.path);
+            }
+        }
+        for (host, paths) in paths_by_host {
+            let destination = host
+                .as_ref()
+                .map(|host| format!(" to {host}"))
+                .unwrap_or_default();
+            let sample_paths: Vec<_> = paths.iter().take(5).collect();
+            results.push(finding(
+                id,
+                level,
+                format!(
+                    "{name} disclosure{destination} ({} field path(s))",
+                    paths.len()
+                ),
+                host.as_deref(),
+                json!({"category": category.as_str(), "samplePaths": sample_paths}),
+            ));
+        }
+    }
+    let blocked_hosts: BTreeSet<_> = report
+        .tls_blocked_hosts
+        .iter()
+        .map(|host| host.to_ascii_lowercase())
+        .collect();
+    for host in &blocked_hosts {
+        results.push(finding(
+            TLS_BLOCKED_RULE,
+            "warning",
+            format!("TLS inspection was blocked for {host}"),
+            Some(host),
+            json!({}),
+        ));
+    }
+    if report.health != RunHealth::Ok {
+        let health = report.health.as_str();
+        let level = if report.health == RunHealth::Failed {
+            "error"
+        } else {
+            "warning"
+        };
+        results.push(finding(
+            HEALTH_RULE,
+            level,
+            format!("Capture health is {health}"),
+            None,
+            json!({"health": health, "healthNotes": report.health_notes}),
+        ));
+    }
+    if let Some(evaluation) = policy_eval {
+        for violation in &evaluation.violations {
+            let mut properties = json!({"policyRuleId": violation.rule_id});
+            if let Some(category) = &violation.category {
+                properties["category"] = json!(category);
+            }
+            results.push(finding(
+                POLICY_RULE,
+                "error",
+                violation.message.clone(),
+                violation.host.as_deref(),
+                properties,
+            ));
+        }
+    }
+
+    json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "Glassbox", "version": env!("CARGO_PKG_VERSION"), "rules": rules}},
+            "results": results
+        }]
+    })
+}
+
+pub fn write_sarif(
+    path: &Path,
+    report: &TelemetryReport,
+    policy_eval: Option<&PolicyEvaluation>,
+) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create SARIF directory {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&build_sarif_log(report, policy_eval))?;
+    fs::write(path, bytes).with_context(|| format!("Failed to write SARIF {}", path.display()))
+}
