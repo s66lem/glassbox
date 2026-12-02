@@ -619,18 +619,25 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
     }
     let deadline = std::time::Instant::now() + timeout;
     let exited = loop {
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        if rem.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if std::time::Instant::now() >= deadline {
             break false;
         }
         if let Ok(Some(_)) = child.try_wait() {
             break true;
         }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break false;
+        }
         std::thread::sleep(rem.min(Duration::from_millis(10)));
     };
     if !exited {
+        let _ = child.kill();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         return None;
     }
     let rem = deadline.saturating_duration_since(std::time::Instant::now());
