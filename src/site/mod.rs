@@ -2151,24 +2151,31 @@ fn purge_superseded_site_artifacts(site_dir: &Path) -> Result<()> {
 
     let mut errors: Vec<String> = Vec::new();
     let gens_dir = site_dir.join("gens");
-    if gens_dir.exists() {
-        for entry_res in fs::read_dir(&gens_dir)? {
-            let entry = entry_res?;
-            let name = entry.file_name();
-            if name.to_str() != Some(active_gen) {
-                let p = entry.path();
-                let res = if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                if let Err(err) = res {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        errors.push(format!("{}: {err}", p.display()));
+    match fs::read_dir(&gens_dir) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = entry_res?;
+                let name = entry.file_name();
+                if name.to_str() != Some(active_gen) {
+                    let p = entry.path();
+                    let res = if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(&p)
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                    if let Err(err) = res {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            errors.push(format!("{}: {err}", p.display()));
+                        }
                     }
                 }
             }
+            if let Err(err) = sync_parent_dir(&gens_dir) {
+                errors.push(format!("sync {}: {err}", gens_dir.display()));
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => errors.push(format!("{}: {err}", gens_dir.display())),
     }
 
     let marker_path = gens_dir.join(active_gen).join(".committed.json");
@@ -2185,22 +2192,32 @@ fn purge_superseded_site_artifacts(site_dir: &Path) -> Result<()> {
         live_hashes.insert(sha256_hex(&icon_bytes));
     }
     let objects_dir = site_dir.join("objects");
-    if objects_dir.exists() {
-        for obj_res in fs::read_dir(&objects_dir)? {
-            let obj = obj_res?;
-            let p = obj.path();
-            let keep = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| live_hashes.contains(stem));
-            if !keep {
-                if let Err(err) = fs::remove_file(&p) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        errors.push(format!("{}: {err}", p.display()));
+    match fs::read_dir(&objects_dir) {
+        Ok(entries) => {
+            for obj_res in entries {
+                let obj = obj_res?;
+                let p = obj.path();
+                let keep = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| live_hashes.contains(stem));
+                if !keep {
+                    if let Err(err) = fs::remove_file(&p) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            errors.push(format!("{}: {err}", p.display()));
+                        }
                     }
                 }
             }
+            if let Err(err) = sync_parent_dir(&objects_dir) {
+                errors.push(format!("sync {}: {err}", objects_dir.display()));
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => errors.push(format!("{}: {err}", objects_dir.display())),
+    }
+    if let Err(err) = sync_parent_dir(site_dir) {
+        errors.push(format!("sync {}: {err}", site_dir.display()));
     }
     if !errors.is_empty() {
         bail!(
@@ -2662,10 +2679,13 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
             }
         }
     }
-    // Remove now-empty capture subdirectories bottom-up.
+    // Remove now-empty capture subdirectories bottom-up and sync parent metadata before returning.
     candidate_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in candidate_dirs {
         let _ = fs::remove_dir(&d);
+    }
+    if let Err(err) = sync_parent_dir(&canon_root) {
+        errors.push(format!("sync {}: {err}", canon_root.display()));
     }
     if !errors.is_empty() {
         bail!(
@@ -2807,29 +2827,43 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     }
 
     if any_committed {
-        let purge_res = if site_dir.join("index.html").exists() {
-            purge_superseded_site_artifacts(&site_dir)
-        } else {
-            // No active index exists; remove any orphaned generations/objects rather than skipping purge.
-            let mut orphan_errors = Vec::new();
-            for sub in ["gens", "objects"] {
-                let p = site_dir.join(sub);
-                if p.exists() {
-                    if let Err(err) = fs::remove_dir_all(&p) {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            orphan_errors.push(format!("{}: {err}", p.display()));
+        let index_path = site_dir.join("index.html");
+        let purge_res = match fs::symlink_metadata(&index_path) {
+            Ok(_) => purge_superseded_site_artifacts(&site_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Only when `site/index.html` is genuinely absent (NotFound) do we remove orphaned
+                // `site/gens/` and `site/objects/` and flush `site/` before clearing the journal.
+                let mut orphan_errors = Vec::new();
+                for sub in ["gens", "objects"] {
+                    let p = site_dir.join(sub);
+                    if let Err(rm_err) = fs::remove_dir_all(&p) {
+                        if rm_err.kind() != std::io::ErrorKind::NotFound {
+                            orphan_errors.push(format!("{}: {rm_err}", p.display()));
                         }
                     }
                 }
+                match fs::symlink_metadata(&site_dir) {
+                    Ok(_) => {
+                        if let Err(sync_err) = sync_parent_dir(&site_dir) {
+                            orphan_errors.push(format!("sync {}: {sync_err}", site_dir.display()));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => orphan_errors.push(format!("{}: {e}", site_dir.display())),
+                }
+                if orphan_errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Failed to purge orphaned site directories: {}",
+                        orphan_errors.join("; ")
+                    ))
+                }
             }
-            if orphan_errors.is_empty() {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "Failed to purge orphaned site directories: {}",
-                    orphan_errors.join("; ")
-                ))
-            }
+            Err(err) => Err(anyhow::anyhow!(
+                "Failed to stat active site index {}: {err}",
+                index_path.display()
+            )),
         };
         if let Err(err) = purge_res {
             errors.push(err.to_string());
@@ -3029,10 +3063,14 @@ pub(crate) fn delete_report_and_rebuild(
             // parent-directory flush error is still restored cleanly.
             let mut rollback = Ok(());
             for pair in &staged_pairs {
-                if pair.backup.exists() {
-                    if let Err(restore_err) = atomic_rename_durable(&pair.backup, &pair.original) {
-                        rollback = Err(restore_err);
+                match fs::symlink_metadata(&pair.backup) {
+                    Ok(_) => {
+                        if let Err(restore_err) = atomic_rename_durable(&pair.backup, &pair.original) {
+                            rollback = Err(restore_err);
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => rollback = Err(e.into()),
                 }
             }
             if rollback.is_ok() {
