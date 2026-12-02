@@ -504,4 +504,26 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     fs::write(&marker_path, saved_marker).unwrap();
     resume_pending_deletions(root).unwrap();
     assert!(!journal.exists());
+
+    // 5. Verify committed recovery with a missing `site/index.html` still purges orphaned
+    //    `site/gens/` and `site/objects/` instead of silently skipping them.
+    fs::remove_file(site_dir.join("index.html")).unwrap();
+    let orphan_gen = site_dir.join("gens/orphan_no_idx");
+    fs::create_dir_all(&orphan_gen).unwrap();
+    fs::write(orphan_gen.join("old.html"), b"stale").unwrap();
+    fs::write(
+        &journal,
+        serde_json::to_vec(&json!([{
+            "slug": "purge-app",
+            "version": "1.0.0",
+            "stage": "committed",
+            "backups": []
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    resume_pending_deletions(root).unwrap();
+    assert!(!site_dir.join("gens").exists(), "orphaned site/gens must be purged when index is missing");
+    assert!(!site_dir.join("objects").exists(), "orphaned site/objects must be purged when index is missing");
+    assert!(!journal.exists());
 }

@@ -2806,11 +2806,35 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
         }
     }
 
-    if any_committed && site_dir.join("index.html").exists() {
-        if let Err(err) = purge_superseded_site_artifacts(&site_dir) {
+    if any_committed {
+        let purge_res = if site_dir.join("index.html").exists() {
+            purge_superseded_site_artifacts(&site_dir)
+        } else {
+            // No active index exists; remove any orphaned generations/objects rather than skipping purge.
+            let mut orphan_errors = Vec::new();
+            for sub in ["gens", "objects"] {
+                let p = site_dir.join(sub);
+                if p.exists() {
+                    if let Err(err) = fs::remove_dir_all(&p) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            orphan_errors.push(format!("{}: {err}", p.display()));
+                        }
+                    }
+                }
+            }
+            if orphan_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "Failed to purge orphaned site directories: {}",
+                    orphan_errors.join("; ")
+                ))
+            }
+        };
+        if let Err(err) = purge_res {
             errors.push(err.to_string());
             // Keep a committed retry marker even if all report/capture unlinks succeeded so
-            // subsequent recovery always retries `purge_superseded_site_artifacts`.
+            // subsequent recovery always retries site artifact purging.
             if remaining.is_empty() {
                 remaining.push(PendingDeleteEntry {
                     slug: String::new(),
@@ -2825,13 +2849,17 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     }
 
     if errors.is_empty() {
-        let _ = fs::remove_file(&journal_path);
+        match fs::remove_file(&journal_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
         if let Some(parent) = journal_path.parent() {
             let _ = sync_parent_dir(parent);
         }
         Ok(())
     } else {
-        let _ = atomic_write_file(&journal_path, serde_json::to_string(&remaining)?.as_bytes());
+        atomic_write_file(&journal_path, serde_json::to_string(&remaining)?.as_bytes())?;
         bail!(
             "Post-delete cleanup is incomplete (will retry on next operation): {}",
             errors.join("; ")
@@ -2877,11 +2905,7 @@ fn find_diffs_referencing_snapshot(root: &Path, slug: &str, version: &str) -> Re
                                 if refs_from || refs_to {
                                     let md = cp.with_extension("md");
                                     matches.push(cp);
-                                    if md.is_file()
-                                        && fs::symlink_metadata(&md)
-                                            .map(|m| !m.file_type().is_symlink())
-                                            .unwrap_or(false)
-                                    {
+                                    if is_regular_file_no_symlink(&md) {
                                         matches.push(md);
                                     }
                                 }
@@ -2985,12 +3009,10 @@ pub(crate) fn delete_report_and_rebuild(
     });
     atomic_write_file(&journal_path, serde_json::to_string(&journal_entries)?.as_bytes())?;
 
-    let mut renamed = Vec::new();
     let result = (|| -> Result<()> {
         for pair in &staged_pairs {
             // Flush parent directory metadata on every staged rename before committing the new site.
             atomic_rename_durable(&pair.original, &pair.backup)?;
-            renamed.push(pair.clone());
         }
         build_static_site_locked(
             &reports_dir,
@@ -3003,14 +3025,21 @@ pub(crate) fn delete_report_and_rebuild(
     if let Err(err) = result {
         // The final index rename can succeed before a durability flush reports an error.
         if fs::read(&index_path).ok() == previous_index || !verify_published_site(&site_dir) {
+            // Inspect every planned staged pair so a rename that succeeded right before a
+            // parent-directory flush error is still restored cleanly.
             let mut rollback = Ok(());
-            for pair in renamed {
-                if let Err(restore_err) = fs::rename(&pair.backup, &pair.original) {
-                    rollback = Err(restore_err);
+            for pair in &staged_pairs {
+                if pair.backup.exists() {
+                    if let Err(restore_err) = atomic_rename_durable(&pair.backup, &pair.original) {
+                        rollback = Err(restore_err);
+                    }
                 }
             }
             if rollback.is_ok() {
                 let _ = fs::remove_file(&journal_path);
+                if let Some(parent) = journal_path.parent() {
+                    let _ = sync_parent_dir(parent);
+                }
             }
             rollback
                 .with_context(|| format!("Report restore failed after deletion failed: {err:#}"))?;
