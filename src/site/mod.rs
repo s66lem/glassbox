@@ -2668,23 +2668,36 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
         }
     }
     // Also remove legacy manifest-less `captures/<safe_slug>/<safe_ver>/records.jsonl`, verifying
-    // no path component is a symlink and the target stays strictly inside `canon_root`.
+    // no path component is a symlink and surfacing any non-NotFound metadata errors.
     let slug_dir = canon_root.join(safe_path_segment(slug));
     let ver_dir = slug_dir.join(safe_path_segment(version));
     let legacy_rec = ver_dir.join("records.jsonl");
-    let safe_legacy = |p: &Path| {
-        fs::symlink_metadata(p)
-            .map(|m| !m.file_type().is_symlink())
-            .unwrap_or(false)
+    let check_non_symlink = |p: &Path, errors: &mut Vec<String>| -> Option<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => Some(false),
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                errors.push(format!("stat {}: {e}", p.display()));
+                None
+            }
+        }
     };
-    let manifest_absent = matches!(
-        fs::symlink_metadata(ver_dir.join("manifest.json")),
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-    );
-    if safe_legacy(&slug_dir) && safe_legacy(&ver_dir) && safe_legacy(&legacy_rec) && manifest_absent
+    let manifest_state = match fs::symlink_metadata(ver_dir.join("manifest.json")) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(e) => {
+            errors.push(format!("stat {}: {e}", ver_dir.join("manifest.json").display()));
+            None
+        }
+    };
+    if check_non_symlink(&slug_dir, &mut errors) == Some(true)
+        && check_non_symlink(&ver_dir, &mut errors) == Some(true)
+        && check_non_symlink(&legacy_rec, &mut errors) == Some(true)
+        && manifest_state == Some(false)
     {
-        if let (Ok(c_ver), Ok(c_rec)) = (ver_dir.canonicalize(), legacy_rec.canonicalize()) {
-            if c_ver.starts_with(&canon_root) && c_rec.starts_with(&c_ver) {
+        match (ver_dir.canonicalize(), legacy_rec.canonicalize()) {
+            (Ok(c_ver), Ok(c_rec)) if c_ver.starts_with(&canon_root) && c_rec.starts_with(&c_ver) => {
                 match fs::remove_file(&c_rec) {
                     Ok(()) => {
                         dirty_dirs.insert(c_ver.clone());
@@ -2694,16 +2707,23 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
                 }
                 candidate_dirs.push(c_ver);
             }
+            (Err(err), _) | (_, Err(err)) if err.kind() != std::io::ErrorKind::NotFound => {
+                errors.push(format!("canonicalize {}: {err}", legacy_rec.display()));
+            }
+            _ => {}
         }
     }
-    // Remove now-empty capture subdirectories bottom-up and flush every surviving mutated dir.
+    // Remove now-empty capture subdirectories bottom-up, then flush every surviving capture
+    // directory (including nested dirs untouched on retry so a prior attempt's failed flush is
+    // still made durable before the journal is cleared).
     candidate_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for d in candidate_dirs {
-        if fs::remove_dir(&d).is_ok() {
+    for d in &candidate_dirs {
+        if fs::remove_dir(d).is_ok() {
             if let Some(parent) = d.parent() {
                 dirty_dirs.insert(parent.to_path_buf());
             }
         }
+        dirty_dirs.insert(d.clone());
     }
     dirty_dirs.insert(canon_root.clone());
     for d in dirty_dirs {
@@ -2765,12 +2785,22 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
     let mut any_committed = false;
 
+    let sync_if_dir_exists = |dir: &Path| -> Result<()> {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => sync_parent_dir(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    };
+
     for entry in entries {
         let is_committed = entry.stage == DeleteStage::Committed
             || (site_valid && current_index_sha != entry.previous_index_sha);
 
         if !is_committed {
             // Crash occurred before `site/index.html` flipped: durably roll back any renamed files.
+            // Flush parent directories even when `backup` is already `NotFound` so a retry after a
+            // prior failed flush still makes the earlier rename durable before clearing the journal.
             let mut rollback_remaining = Vec::new();
             for pair in entry.staged_files {
                 match fs::symlink_metadata(&pair.backup) {
@@ -2784,7 +2814,21 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
                             rollback_remaining.push(pair);
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let mut sync_failed = false;
+                        for parent in [pair.original.parent(), pair.backup.parent()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Err(sync_err) = sync_if_dir_exists(parent) {
+                                sync_failed = true;
+                                errors.push(format!("sync {}: {sync_err}", parent.display()));
+                            }
+                        }
+                        if sync_failed {
+                            rollback_remaining.push(pair);
+                        }
+                    }
                     Err(err) => {
                         errors.push(format!(
                             "Stat rollback backup {} failed: {err}",
@@ -2812,23 +2856,26 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
         let mut remaining_staged = Vec::new();
         let mut remaining_backups = Vec::new();
         // Remove BOTH `backup` AND `original` (in case a power-loss crash before dir sync let an
-        // original report/diff reappear after `site/index.html` already flipped) and flush parents.
+        // original report/diff reappear after `site/index.html` already flipped) and flush parents
+        // even on `NotFound` so a retry after an earlier flush failure cannot clear the journal early.
         for pair in entry.staged_files {
             let mut pair_failed = false;
             for path in [&pair.backup, &pair.original] {
-                match fs::remove_file(path) {
-                    Ok(()) => {
-                        if let Some(parent) = path.parent() {
-                            if let Err(err) = sync_parent_dir(parent) {
-                                pair_failed = true;
-                                errors.push(format!("sync {}: {err}", parent.display()));
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                let unlinked_or_absent = match fs::remove_file(path) {
+                    Ok(()) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                     Err(err) => {
                         pair_failed = true;
                         errors.push(format!("{}: {err}", path.display()));
+                        false
+                    }
+                };
+                if unlinked_or_absent {
+                    if let Some(parent) = path.parent() {
+                        if let Err(err) = sync_if_dir_exists(parent) {
+                            pair_failed = true;
+                            errors.push(format!("sync {}: {err}", parent.display()));
+                        }
                     }
                 }
             }
@@ -2839,19 +2886,21 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
         }
         for backup in entry.backups {
             let mut backup_failed = false;
-            match fs::remove_file(&backup) {
-                Ok(()) => {
-                    if let Some(parent) = backup.parent() {
-                        if let Err(err) = sync_parent_dir(parent) {
-                            backup_failed = true;
-                            errors.push(format!("sync {}: {err}", parent.display()));
-                        }
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            let unlinked_or_absent = match fs::remove_file(&backup) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                 Err(err) => {
                     backup_failed = true;
                     errors.push(format!("{}: {err}", backup.display()));
+                    false
+                }
+            };
+            if unlinked_or_absent {
+                if let Some(parent) = backup.parent() {
+                    if let Err(err) = sync_if_dir_exists(parent) {
+                        backup_failed = true;
+                        errors.push(format!("sync {}: {err}", parent.display()));
+                    }
                 }
             }
             if backup_failed {
