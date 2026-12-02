@@ -419,7 +419,39 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     assert!(!bak.exists());
     assert!(!journal.exists());
 
-    // 2. Simulate a post-commit crash (`stage: "committed"`) leaving a stranded backup file.
+    // 2. Simulate a crash immediately AFTER `site/index.html` flipped while journal still says
+    //    `stage: "staged"` (with an old `previousIndexSha`) AND a resurrected original file:
+    //    `resume_pending_deletions` must promote to committed, delete BOTH backup and original,
+    //    purge any stale generation, and remove the journal.
+    let stale_gen = site_dir.join("gens/stale999");
+    fs::create_dir_all(&stale_gen).unwrap();
+    fs::write(stale_gen.join("old.html"), b"stale").unwrap();
+    let resurrected_orig = root.join("data/reports/resurrected.json");
+    let post_swap_bak = root.join("data/reports/.resurrected.tmp");
+    fs::write(&resurrected_orig, b"{}").unwrap();
+    fs::write(&post_swap_bak, b"{}").unwrap();
+    fs::write(
+        &journal,
+        serde_json::to_vec(&json!([{
+            "slug": "purge-app",
+            "version": "1.0.0",
+            "stage": "staged",
+            "previousIndexSha": "0000000000000000000000000000000000000000000000000000000000000000",
+            "stagedFiles": [{
+                "original": resurrected_orig.to_string_lossy(),
+                "backup": post_swap_bak.to_string_lossy()
+            }]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    resume_pending_deletions(root).unwrap();
+    assert!(!resurrected_orig.exists(), "post-swap recovery must remove resurrected original");
+    assert!(!post_swap_bak.exists(), "post-swap recovery must remove backup");
+    assert!(!stale_gen.exists(), "post-swap recovery must purge stale generation");
+    assert!(!journal.exists());
+
+    // 3. Simulate a post-commit crash (`stage: "committed"`) leaving a stranded backup file.
     let stranded = root.join("data/reports/.stranded.tmp");
     fs::write(&stranded, b"stale").unwrap();
     fs::write(
@@ -435,5 +467,41 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     .unwrap();
     resume_pending_deletions(root).unwrap();
     assert!(!stranded.exists());
+    assert!(!journal.exists());
+
+    // 4. Verify site-artifact purge failure retains a non-empty committed retry entry (never `[]`).
+    let stale_gen2 = site_dir.join("gens/stale_retry");
+    fs::create_dir_all(&stale_gen2).unwrap();
+    let locked_file = stale_gen2.join("locked.html");
+    fs::write(&locked_file, b"stale").unwrap();
+    // Corrupt active generation manifest temporarily so `purge_superseded_site_artifacts` returns Err.
+    let active_idx = fs::read_to_string(site_dir.join("index.html")).unwrap();
+    let (_, gen_rest) = active_idx
+        .split_once("name=\"glassbox-generation\" content=\"")
+        .unwrap();
+    let (active_gen, _) = gen_rest.split_once('"').unwrap();
+    let marker_path = site_dir.join("gens").join(active_gen).join(".committed.json");
+    let saved_marker = fs::read(&marker_path).unwrap();
+    fs::write(&marker_path, b"not-json").unwrap();
+    fs::write(
+        &journal,
+        serde_json::to_vec(&json!([{
+            "slug": "purge-app",
+            "version": "1.0.0",
+            "stage": "committed",
+            "backups": []
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(resume_pending_deletions(root).is_err());
+    let persisted: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert!(
+        !persisted.as_array().unwrap().is_empty(),
+        "journal must NOT be rewritten to [] when site artifact purge fails"
+    );
+    // Restore marker and verify the next retry succeeds and clears the journal.
+    fs::write(&marker_path, saved_marker).unwrap();
+    resume_pending_deletions(root).unwrap();
     assert!(!journal.exists());
 }

@@ -1830,6 +1830,12 @@ fn is_newer_diff(candidate: &VersionDiff, existing: &VersionDiff) -> bool {
     }
 }
 
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 /// Monotonically commits a diff under the publish lock using immutable content-revisioned pairs
 /// (`{stem}-r{rev8}.md` + `{stem}-r{rev8}.json`):
 /// - Scans ALL matching `.json` files across `data/diffs/` first to find the single global newest
@@ -1934,9 +1940,10 @@ fn commit_diff_locked(root: &Path, diff: &VersionDiff) -> Result<(PathBuf, PathB
             let (newest_path, newest_diff) = &matching[best_i];
             let newest_md = newest_path.with_extension("md");
             let expected_md = render_diff_markdown(newest_diff);
-            let md_matches = fs::read_to_string(&newest_md)
-                .map(|cur| cur == expected_md)
-                .unwrap_or(false);
+            let md_matches = is_regular_file_no_symlink(&newest_md)
+                && fs::read_to_string(&newest_md)
+                    .map(|cur| cur == expected_md)
+                    .unwrap_or(false);
             if !md_matches {
                 atomic_write_file(&newest_md, expected_md.as_bytes())?;
             }
@@ -2424,7 +2431,7 @@ pub fn publish_report(
     // If `out_path` is occupied by a legacy-encoded report belonging to a DIFFERENT `(app_slug, version)`
     // (e.g., legacy `1|2` sitting at `1_2.json`), relocate that legacy report to its injective canonical
     // path before writing `out_path` so no legacy snapshot is ever overwritten.
-    if out_path.exists() {
+    if is_regular_file_no_symlink(&out_path) {
         if let Some(occ) = fs::File::open(&out_path)
             .ok()
             .and_then(|f| {
@@ -2436,19 +2443,22 @@ pub fn publish_report(
                     .join(safe_path_segment(&occ.app_slug))
                     .join(format!("{}.json", safe_path_segment(&occ.version)));
                 if occ_dest != out_path {
-                    let keep_existing_dest = fs::File::open(&occ_dest)
-                        .ok()
-                        .and_then(|f| {
-                            serde_json::from_reader::<_, TelemetryReport>(std::io::BufReader::new(f))
+                    let keep_existing_dest = is_regular_file_no_symlink(&occ_dest)
+                        && fs::File::open(&occ_dest)
+                            .ok()
+                            .and_then(|f| {
+                                serde_json::from_reader::<_, TelemetryReport>(
+                                    std::io::BufReader::new(f),
+                                )
                                 .ok()
-                        })
-                        .map(|dest_rep| {
-                            dest_rep.app_slug == occ.app_slug
-                                && dest_rep.version == occ.version
-                                && compare_timestamps(&dest_rep.generated_at, &occ.generated_at)
-                                    != std::cmp::Ordering::Less
-                        })
-                        .unwrap_or(false);
+                            })
+                            .map(|dest_rep| {
+                                dest_rep.app_slug == occ.app_slug
+                                    && dest_rep.version == occ.version
+                                    && compare_timestamps(&dest_rep.generated_at, &occ.generated_at)
+                                        != std::cmp::Ordering::Less
+                            })
+                            .unwrap_or(false);
                     if !keep_existing_dest {
                         if let Some(parent) = occ_dest.parent() {
                             create_dir_all_durable(parent)?;
@@ -2593,16 +2603,21 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
                         if let Some(parent) = p.parent() {
                             if let Some(rec_name) = Path::new(&mf.records_file).file_name() {
                                 let rec_path = parent.join(rec_name);
-                                // Do not follow a symlinked records file.
+                                // Never follow a symlinked records file; fail closed and retain
+                                // the manifest so retries do not lose track of the capture.
                                 let is_symlink = fs::symlink_metadata(&rec_path)
                                     .map(|m| m.file_type().is_symlink())
                                     .unwrap_or(false);
-                                if !is_symlink {
-                                    if let Err(err) = fs::remove_file(&rec_path) {
-                                        if err.kind() != std::io::ErrorKind::NotFound {
-                                            records_removed = false;
-                                            errors.push(format!("{}: {err}", rec_path.display()));
-                                        }
+                                if is_symlink {
+                                    records_removed = false;
+                                    errors.push(format!(
+                                        "Refusing to follow symlinked records file {}",
+                                        rec_path.display()
+                                    ));
+                                } else if let Err(err) = fs::remove_file(&rec_path) {
+                                    if err.kind() != std::io::ErrorKind::NotFound {
+                                        records_removed = false;
+                                        errors.push(format!("{}: {err}", rec_path.display()));
                                     }
                                 }
                             }
@@ -2733,13 +2748,32 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
 
         any_committed = true;
         let mut entry_failed = false;
+        let mut remaining_staged = Vec::new();
         let mut remaining_backups = Vec::new();
-        let all_backups = entry
-            .staged_files
-            .into_iter()
-            .map(|p| p.backup)
-            .chain(entry.backups);
-        for backup in all_backups {
+        // Remove BOTH `backup` AND `original` (in case a power-loss crash before dir sync let an
+        // original report/diff reappear after `site/index.html` already flipped).
+        for pair in entry.staged_files {
+            let mut pair_failed = false;
+            for path in [&pair.backup, &pair.original] {
+                match fs::remove_file(path) {
+                    Ok(()) => {
+                        if let Some(parent) = path.parent() {
+                            let _ = sync_parent_dir(parent);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        pair_failed = true;
+                        errors.push(format!("{}: {err}", path.display()));
+                    }
+                }
+            }
+            if pair_failed {
+                entry_failed = true;
+                remaining_staged.push(pair);
+            }
+        }
+        for backup in entry.backups {
             match fs::remove_file(&backup) {
                 Ok(()) => {
                     if let Some(parent) = backup.parent() {
@@ -2754,9 +2788,11 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
                 }
             }
         }
-        if let Err(err) = purge_captures_for_snapshot(root, &entry.slug, &entry.version) {
-            entry_failed = true;
-            errors.push(err.to_string());
+        if !entry.slug.is_empty() {
+            if let Err(err) = purge_captures_for_snapshot(root, &entry.slug, &entry.version) {
+                entry_failed = true;
+                errors.push(err.to_string());
+            }
         }
         if entry_failed {
             remaining.push(PendingDeleteEntry {
@@ -2764,7 +2800,7 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
                 version: entry.version,
                 stage: DeleteStage::Committed,
                 previous_index_sha: None,
-                staged_files: Vec::new(),
+                staged_files: remaining_staged,
                 backups: remaining_backups,
             });
         }
@@ -2773,6 +2809,18 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     if any_committed && site_dir.join("index.html").exists() {
         if let Err(err) = purge_superseded_site_artifacts(&site_dir) {
             errors.push(err.to_string());
+            // Keep a committed retry marker even if all report/capture unlinks succeeded so
+            // subsequent recovery always retries `purge_superseded_site_artifacts`.
+            if remaining.is_empty() {
+                remaining.push(PendingDeleteEntry {
+                    slug: String::new(),
+                    version: String::new(),
+                    stage: DeleteStage::Committed,
+                    previous_index_sha: None,
+                    staged_files: Vec::new(),
+                    backups: Vec::new(),
+                });
+            }
         }
     }
 
@@ -2940,7 +2988,8 @@ pub(crate) fn delete_report_and_rebuild(
     let mut renamed = Vec::new();
     let result = (|| -> Result<()> {
         for pair in &staged_pairs {
-            fs::rename(&pair.original, &pair.backup)?;
+            // Flush parent directory metadata on every staged rename before committing the new site.
+            atomic_rename_durable(&pair.original, &pair.backup)?;
             renamed.push(pair.clone());
         }
         build_static_site_locked(

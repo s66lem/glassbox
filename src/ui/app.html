@@ -1247,7 +1247,12 @@
     function requestToCurl(rec, shell = "sh") {
       const clean = (v) => String(v || "").replace(/[\r\n\0]/g, "");
       const quoteSh = (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
-      const quotePwsh = (value) => "'" + String(value || "").replace(/'/g, "''") + "'";
+      const toUtf8Base64 = (text) => {
+        const bytes = new TextEncoder().encode(text);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
+      };
       const quoteCurlCfg = (value) => '"' + clean(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
       const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-amz-signature|x-amz-credential|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-goog-api-key|x-datadog-api-key|dd-api-key|x-token|x-[a-z0-9-]+-(?:token|key|secret|signature)|api-key|apikey|access-token|refresh-token|client-secret|private-key|password|token|jwt|dsn)$/i;
       const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
@@ -1271,7 +1276,8 @@
       const framing = /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i;
       const method = /^[A-Z0-9!#$%&'*+.^_`|~-]+$/i.test(clean(rec.method)) ? clean(rec.method) : "GET";
       const safeUrl = redactUrl(rec.url);
-      const safeBody = clean(rec.requestBodyBase64);
+      const rawSafeBody = clean(rec.requestBodyBase64);
+      const safeBody = /^[A-Za-z0-9+/=]+$/.test(rawSafeBody) ? rawSafeBody : "";
       let bodyOmitReason = "";
       if (safeBody) {
         const isCompressed = (rec.encodings || []).some((e) => e && e !== "identity");
@@ -1297,20 +1303,21 @@
       }
       const includeBody = Boolean(safeBody && !bodyOmitReason);
       if (shell === "pwsh") {
-        // Use a curl config file so captured headers/URLs containing `"` or trailing `\` never
-        // pass through Windows PowerShell 5.1 native-command argument quoting.
+        // Base64-encode the UTF-8 curl config file so no captured ASCII or Unicode quote characters
+        // (e.g. U+2018-U+201B) or trailing backslashes ever touch PowerShell's parser.
         const cfgLines = [
           `request = ${quoteCurlCfg(method)}`,
           ...headerEntries.map((h) => `header = ${quoteCurlCfg(h)}`),
           `url = ${quoteCurlCfg(safeUrl)}`,
         ];
+        const cfgB64 = toUtf8Base64(cfgLines.join("\n") + "\n");
         const note = safeBody && bodyOmitReason
           ? `# PowerShell — request body omitted (${bodyOmitReason})\n`
           : (!safeBody && rec.requestBytes > 0 ? `# PowerShell — request body unavailable in the capture\n` : `# PowerShell\n`);
         if (includeBody) {
-          return `${note}$cfg = [IO.Path]::GetTempFileName(); $body = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllText($cfg, ${quotePwsh(cfgLines.join("\n") + "\n")}, [Text.UTF8Encoding]::new($false)); [IO.File]::WriteAllBytes($body, [Convert]::FromBase64String(${quotePwsh(safeBody)})); curl.exe -q --globoff --proto '=http,https' --config $cfg --data-binary "@$body" } finally { Remove-Item -LiteralPath $cfg,$body -Force -ErrorAction SilentlyContinue }`;
+          return `${note}$cfg = [IO.Path]::GetTempFileName(); $body = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllBytes($cfg, [Convert]::FromBase64String('${cfgB64}')); [IO.File]::WriteAllBytes($body, [Convert]::FromBase64String('${safeBody}')); curl.exe -q --globoff --proto '=http,https' --config $cfg --data-binary "@$body" } finally { Remove-Item -LiteralPath $cfg,$body -Force -ErrorAction SilentlyContinue }`;
         }
-        return `${note}$cfg = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllText($cfg, ${quotePwsh(cfgLines.join("\n") + "\n")}, [Text.UTF8Encoding]::new($false)); curl.exe -q --globoff --proto '=http,https' --config $cfg } finally { Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue }`;
+        return `${note}$cfg = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllBytes($cfg, [Convert]::FromBase64String('${cfgB64}')); curl.exe -q --globoff --proto '=http,https' --config $cfg } finally { Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue }`;
       }
       const args = ["curl -q --globoff --proto '=http,https'", `--request ${quoteSh(method)}`];
       for (const header of headerEntries) {
