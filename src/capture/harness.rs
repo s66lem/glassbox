@@ -1164,23 +1164,9 @@ pub async fn run_clean_room_capture_with_options(
         }
     };
 
-    // Re-check cancellation right before publication and inside the blocking commit task so
-    // a cancel arriving during drain or commit scheduling never publishes a partial manifest.
-    let cancel_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()),
-    ));
-    let cancel_monitor = cancel_rx.clone().map(|mut rx| {
-        let flag = std::sync::Arc::clone(&cancel_atomic);
-        tokio::spawn(async move {
-            if rx.wait_for(|v| *v).await.is_ok() {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        })
-    });
-    if cancel_atomic.load(std::sync::atomic::Ordering::SeqCst) {
-        if let Some(m) = cancel_monitor {
-            m.abort();
-        }
+    // Check cancellation directly via the watch receiver synchronously inside `spawn_blocking`
+    // right before committing `manifest.json` (zero async watcher scheduling lag).
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         let _ = fs::remove_file(&records_path).await;
         bail!("Capture cancelled");
     }
@@ -1222,18 +1208,15 @@ pub async fn run_clean_room_capture_with_options(
 
     let final_dir_for_commit = final_dir.clone();
     let manifest_for_commit = manifest.clone();
-    let cancel_for_commit = std::sync::Arc::clone(&cancel_atomic);
+    let cancel_for_commit = cancel_rx.clone();
     let commit_res = tokio::task::spawn_blocking(move || {
-        if cancel_for_commit.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel_for_commit.as_ref().is_some_and(|rx| *rx.borrow()) {
             bail!("Capture cancelled");
         }
         commit_capture_manifest(&final_dir_for_commit, &manifest_for_commit)
     })
     .await
     .context("Manifest commit task panicked")?;
-    if let Some(m) = cancel_monitor {
-        m.abort();
-    }
     let manifest_path = match commit_res {
         Ok(p) => p,
         Err(e) => {
@@ -1314,48 +1297,94 @@ impl Drop for ContainerCleanupGuard {
     }
 }
 
-async fn force_remove_container(mode: SandboxMode, container_name: &str) {
+/// Force-removes a daemon-managed container with a bounded timeout while concurrently draining
+/// stderr so the pipe cannot fill. Returns `true` only when removal succeeded or the container
+/// was already gone; returns `false` on real failures so the fallback Drop guard stays armed.
+async fn force_remove_container(mode: SandboxMode, container_name: &str) -> bool {
     if mode == SandboxMode::Env {
-        return;
+        return true;
     }
     let mut rm = Command::new(mode.as_str());
     rm.args(["rm", "-f", container_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    match rm.spawn() {
-        Ok(mut child) => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(Ok(status)) if status.success() => {}
-            Ok(Ok(status)) => {
-                // Exit code 1 with "No such container" is expected when `--rm` already removed it.
-                let code = status.code().unwrap_or(-1);
-                if code != 1 {
-                    eprintln!(
-                        "[sandbox] warning: `{} rm -f {container_name}` exited with status {code}",
-                        mode.as_str()
-                    );
-                }
-            }
-            Ok(Err(e)) => {
-                eprintln!(
-                    "[sandbox] warning: failed waiting on `{} rm -f {container_name}`: {e}",
-                    mode.as_str()
-                );
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                eprintln!(
-                    "[sandbox] warning: `{} rm -f {container_name}` timed out after 5s",
-                    mode.as_str()
-                );
-            }
-        },
+    let mut child = match rm.spawn() {
+        Ok(c) => c,
         Err(e) => {
             eprintln!(
                 "[sandbox] warning: failed to spawn `{} rm -f {container_name}`: {e}",
                 mode.as_str()
             );
+            return false;
+        }
+    };
+    let stderr_task = child.stderr.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            const MAX_STDERR_BYTES: usize = 16 * 1024;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) => {
+            let stderr = match stderr_task {
+                Some(t) => tokio::time::timeout(Duration::from_millis(500), t)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            if status.success() {
+                return true;
+            }
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("no such container") || lower.contains("not found") {
+                return true;
+            }
+            eprintln!(
+                "[sandbox] warning: `{} rm -f {container_name}` failed (exit {:?}): {stderr}",
+                mode.as_str(),
+                status.code()
+            );
+            false
+        }
+        Ok(Err(e)) => {
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            eprintln!(
+                "[sandbox] warning: failed waiting on `{} rm -f {container_name}`: {e}",
+                mode.as_str()
+            );
+            false
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            eprintln!(
+                "[sandbox] warning: `{} rm -f {container_name}` timed out after 5s",
+                mode.as_str()
+            );
+            false
         }
     }
 }
@@ -1538,10 +1567,14 @@ async fn run_scenario(
     containment.kill_all();
     let _ = child.kill().await;
     let _ = child.wait().await;
-    if let Some(ref cname) = container_name {
-        force_remove_container(ctx.sandbox_mode, cname).await;
+    let container_cleaned = if let Some(ref cname) = container_name {
+        force_remove_container(ctx.sandbox_mode, cname).await
+    } else {
+        true
+    };
+    if container_cleaned {
+        container_guard.disarm();
     }
-    container_guard.disarm();
 
     if cancelled {
         bail!("Capture cancelled");

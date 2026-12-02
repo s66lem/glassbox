@@ -598,6 +598,7 @@ fn hash_str_token(s: &str) -> u64 {
 fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
 
     let mut child = Command::new(bin)
         .args(args)
@@ -606,14 +607,16 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // Drain stdout concurrently on a helper thread so large ps/lsof output never fills the pipe.
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
+            let _ = tx.send(buf);
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
     let deadline = std::time::Instant::now() + timeout;
     let exited = loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -626,14 +629,14 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if exited {
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        None
+    if !exited {
+        return None;
     }
+    let rem = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_millis(100));
+    let bytes = rx.recv_timeout(rem).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]

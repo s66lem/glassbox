@@ -19,21 +19,18 @@ impl OtlpSignal {
         let Some(p) = path else {
             return Self::Unknown;
         };
-        let norm = p.trim_end_matches('/').to_ascii_lowercase();
-        if norm.ends_with("/v1/traces")
-            || norm == "/opentelemetry.proto.collector.trace.v1.traceservice/export"
-        {
-            Self::Traces
-        } else if norm.ends_with("/v1/metrics")
-            || norm == "/opentelemetry.proto.collector.metrics.v1.metricsservice/export"
-        {
-            Self::Metrics
-        } else if norm.ends_with("/v1/logs")
-            || norm == "/opentelemetry.proto.collector.logs.v1.logsservice/export"
-        {
-            Self::Logs
-        } else {
-            Self::Unknown
+        // Exact gRPC full method paths (case-sensitive per gRPC/Protobuf specification)
+        // and exact standard OTLP HTTP/protobuf routes.
+        match p {
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => Self::Traces,
+            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => Self::Metrics,
+            "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => Self::Logs,
+            _ => match p.trim_end_matches('/') {
+                "/v1/traces" => Self::Traces,
+                "/v1/metrics" => Self::Metrics,
+                "/v1/logs" => Self::Logs,
+                _ => Self::Unknown,
+            },
         }
     }
 }

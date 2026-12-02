@@ -1418,19 +1418,30 @@ async fn handle_http(
                             }
                         }
                         let root_for_save = bg_state.root.clone();
+                        let opt_out_cancelled_by_user =
+                            verify_opt_out && *cancel_rx.borrow() && !bg_state.shutting_down_flag.load(Ordering::SeqCst);
                         let publish_cancel = Arc::new(AtomicBool::new(
-                            bg_state.shutting_down_flag.load(Ordering::SeqCst),
+                            bg_state.shutting_down_flag.load(Ordering::SeqCst)
+                                || (!opt_out_cancelled_by_user && *cancel_rx.borrow()),
                         ));
                         let publish_cancel_bg = Arc::clone(&publish_cancel);
-                        let shutdown_ref = Arc::clone(&bg_state.shutting_down_flag);
                         let mut cancel_watch = cancel_rx.clone();
                         let watch_task = tokio::spawn(async move {
-                            let _ = cancel_watch.wait_for(|v| *v).await;
-                            if shutdown_ref.load(Ordering::SeqCst) {
+                            if opt_out_cancelled_by_user {
+                                // Only cancel baseline publication if a new cancel/shutdown arrives.
+                                if cancel_watch.changed().await.is_ok() && *cancel_watch.borrow() {
+                                    publish_cancel_bg.store(true, Ordering::SeqCst);
+                                }
+                            } else if cancel_watch.wait_for(|v| *v).await.is_ok() {
                                 publish_cancel_bg.store(true, Ordering::SeqCst);
                             }
                         });
+                        let cancel_rx_for_pub = cancel_rx.clone();
                         let save_res = run_tracked_publish(&bg_state, move || {
+                            if !opt_out_cancelled_by_user && *cancel_rx_for_pub.borrow() {
+                                publish_cancel.store(true, Ordering::SeqCst);
+                                anyhow::bail!("Publication cancelled");
+                            }
                             persist_report_and_site(&root_for_save, &report, &publish_cancel)?;
                             Ok(report)
                         })

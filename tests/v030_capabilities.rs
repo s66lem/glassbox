@@ -953,6 +953,15 @@ fn otlp_metrics_gauge_zero_attr_and_decoder_strictness() {
     pb_bytes(1, &rs, &mut empty_trace);
     let dec_zero = decode_request_body_for_path(&empty_trace, &headers, Some("/v1/traces"));
     assert_eq!(dec_zero.format, PayloadFormat::OtlpProtobuf);
+    let dec_grpc_exact = decode_request_body_for_path(
+        &empty_trace,
+        &headers,
+        Some("/opentelemetry.proto.collector.trace.v1.TraceService/Export"),
+    );
+    assert_eq!(dec_grpc_exact.format, PayloadFormat::OtlpProtobuf);
+    let dec_non_otlp_path =
+        decode_request_body_for_path(&empty_trace, &headers, Some("/custom/v1/traces"));
+    assert_ne!(dec_non_otlp_path.format, PayloadFormat::OtlpProtobuf);
 
     // 3. Declared application/cbor scalar succeeds; malformed declared application/cbor returns Binary (not Text!)
     let mut cbor_h = BTreeMap::new();
@@ -1112,10 +1121,19 @@ fn r3_council_regressions_cover_cookie_sample_b64gzip_optout_cbor_and_npm_shorth
     assert_eq!(val["1"], json!([10, 20]));
     assert_eq!(val["1#2"], json!(99));
 
-    // 5. Declared invalid application/json does not silently become Form/Text
+    // 5. Declared invalid application/json (including non-UTF-8 / binary CBOR bytes) does not
+    //    silently become Form/Text or fall through to binary sniffers
     let dec_bad_json = decode_request_body(b"a=1&b=2", &jh);
     assert_eq!(dec_bad_json.format, PayloadFormat::Binary);
     assert!(!dec_bad_json.decode_warnings.is_empty());
+
+    let dec_non_utf8_json = decode_request_body(b"{\"a\":\"\xff\xfe\"}", &jh);
+    assert_eq!(dec_non_utf8_json.format, PayloadFormat::Binary);
+    assert!(!dec_non_utf8_json.decode_warnings.is_empty());
+
+    let dec_cbor_as_json = decode_request_body(&[0xa1, 0x61, b'a', 0x01], &jh);
+    assert_eq!(dec_cbor_as_json.format, PayloadFormat::Binary);
+    assert!(!dec_cbor_as_json.decode_warnings.is_empty());
 
     // 6. CLI --npm rejects GitHub `owner/repo` shorthand
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_glassbox"))

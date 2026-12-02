@@ -380,8 +380,41 @@ pub fn decode_request_body_for_path(
     }
 
     let is_declared_json = media_type == "application/json" || media_type.ends_with("+json");
+    if is_declared_json {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&buffer) {
+            if let Some(gql) = try_enrich_graphql_json(parsed.clone()) {
+                return DecodedPayload {
+                    encodings,
+                    format: PayloadFormat::Graphql,
+                    raw_bytes: raw_body.len(),
+                    decoded_bytes: buffer.len(),
+                    structured: Some(gql),
+                    decode_warnings: warnings,
+                };
+            }
+            return DecodedPayload {
+                encodings,
+                format: PayloadFormat::Json,
+                raw_bytes: raw_body.len(),
+                decoded_bytes: buffer.len(),
+                structured: Some(parsed),
+                decode_warnings: warnings,
+            };
+        }
+        warnings.push(format!(
+            "Declared {media_type} payload failed strict UTF-8 JSON decoding."
+        ));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
+    }
+
     let is_declared_text = media_type.starts_with("text/")
-        || is_declared_json
         || media_type == "application/graphql"
         || media_type == "application/x-www-form-urlencoded"
         || media_type == "multipart/form-data"
@@ -427,7 +460,7 @@ pub fn decode_request_body_for_path(
             }
         }
 
-        if is_declared_json || text.starts_with('{') || text.starts_with('[') {
+        if text.starts_with('{') || text.starts_with('[') {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
                 if let Some(gql) = try_enrich_graphql_json(parsed.clone()) {
                     return DecodedPayload {
@@ -445,17 +478,6 @@ pub fn decode_request_body_for_path(
                     raw_bytes: raw_body.len(),
                     decoded_bytes: buffer.len(),
                     structured: Some(parsed),
-                    decode_warnings: warnings,
-                };
-            }
-            if is_declared_json {
-                warnings.push(format!("Declared {media_type} payload failed JSON decoding."));
-                return DecodedPayload {
-                    encodings,
-                    format: PayloadFormat::Binary,
-                    raw_bytes: raw_body.len(),
-                    decoded_bytes: buffer.len(),
-                    structured: None,
                     decode_warnings: warnings,
                 };
             }
