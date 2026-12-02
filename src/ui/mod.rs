@@ -1340,7 +1340,6 @@ async fn handle_http(
                 {
                     Ok(cap) => {
                         let mut report = build_telemetry_report(&cap.manifest, &cap.records);
-                        let mut opt_out_cancelled_by_user = false;
                         if verify_opt_out {
                             update_job(&bg_state, &bg_job_id, |j| {
                                 j.interactive = false;
@@ -1370,43 +1369,41 @@ async fn handle_http(
                                     )
                                     .await;
                                     let _ = opt_temp.close();
-                                    if bg_state.shutting_down_flag.load(Ordering::SeqCst) {
+                                    if bg_state.shutting_down_flag.load(Ordering::SeqCst)
+                                        || *cancel_rx.borrow()
+                                    {
+                                        let msg = if bg_state.shutting_down_flag.load(Ordering::SeqCst) {
+                                            "Glassbox shutting down; opt-out verification aborted"
+                                        } else {
+                                            "Audit cancelled during opt-out verification"
+                                        };
                                         update_job(&bg_state, &bg_job_id, |j| {
                                             j.status = "error".into();
                                             j.interactive = false;
                                             j.stopping = false;
-                                            j.message = "Glassbox shutting down; opt-out verification aborted".into();
+                                            j.message = msg.into();
                                         });
                                         clear_job_cancel(&bg_state, &bg_job_id);
                                         return;
                                     }
-                                    if *cancel_rx.borrow() {
-                                        opt_out_cancelled_by_user = true;
-                                        report.opt_out_verification = Some(inconclusive_opt_out(
-                                            &report,
-                                            applied_keys,
-                                            "Opt-out verification cancelled by user.".to_string(),
-                                        ));
-                                    } else {
-                                        match opt_res {
-                                            Ok(opt_cap) => {
-                                                let opt_rep = build_telemetry_report(
-                                                    &opt_cap.manifest,
-                                                    &opt_cap.records,
-                                                );
-                                                report.opt_out_verification = Some(evaluate_opt_out(
-                                                    &report,
-                                                    &opt_rep,
-                                                    applied_keys,
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                report.opt_out_verification = Some(inconclusive_opt_out(
-                                                    &report,
-                                                    applied_keys,
-                                                    format!("Opt-out re-run failed: {err}"),
-                                                ));
-                                            }
+                                    match opt_res {
+                                        Ok(opt_cap) => {
+                                            let opt_rep = build_telemetry_report(
+                                                &opt_cap.manifest,
+                                                &opt_cap.records,
+                                            );
+                                            report.opt_out_verification = Some(evaluate_opt_out(
+                                                &report,
+                                                &opt_rep,
+                                                applied_keys,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            report.opt_out_verification = Some(inconclusive_opt_out(
+                                                &report,
+                                                applied_keys,
+                                                format!("Opt-out re-run failed: {err}"),
+                                            ));
                                         }
                                     }
                                 }
@@ -1422,20 +1419,12 @@ async fn handle_http(
                         let root_for_save = bg_state.root.clone();
                         let publish_cancel = Arc::new(AtomicBool::new(
                             bg_state.shutting_down_flag.load(Ordering::SeqCst)
-                                || (!opt_out_cancelled_by_user && *cancel_rx.borrow()),
+                                || *cancel_rx.borrow(),
                         ));
                         let publish_cancel_bg = Arc::clone(&publish_cancel);
                         let mut cancel_watch = cancel_rx.clone();
-                        if opt_out_cancelled_by_user {
-                            let _ = cancel_watch.borrow_and_update();
-                        }
                         let watch_task = tokio::spawn(async move {
-                            if opt_out_cancelled_by_user {
-                                // Only cancel baseline publication if a new cancel/shutdown arrives.
-                                if cancel_watch.changed().await.is_ok() && *cancel_watch.borrow() {
-                                    publish_cancel_bg.store(true, Ordering::SeqCst);
-                                }
-                            } else if cancel_watch.wait_for(|v| *v).await.is_ok() {
+                            if cancel_watch.wait_for(|v| *v).await.is_ok() {
                                 publish_cancel_bg.store(true, Ordering::SeqCst);
                             }
                         });
@@ -1443,7 +1432,7 @@ async fn handle_http(
                         let shutting_down_for_pub = Arc::clone(&bg_state.shutting_down_flag);
                         let save_res = run_tracked_publish(&bg_state, move || {
                             if shutting_down_for_pub.load(Ordering::SeqCst)
-                                || (!opt_out_cancelled_by_user && *cancel_rx_for_pub.borrow())
+                                || *cancel_rx_for_pub.borrow()
                             {
                                 publish_cancel.store(true, Ordering::SeqCst);
                                 anyhow::bail!("Publication cancelled");
@@ -1590,9 +1579,12 @@ async fn handle_http(
                                 }
                             });
                             let cancel_rx_for_pub = cancel_rx.clone();
+                            let shutting_down_for_pub = Arc::clone(&bg_state.shutting_down_flag);
                             // Save each version report without rebuilding the site; rebuild once after the batch.
                             let save_res = run_tracked_publish(&bg_state, move || {
-                                if *cancel_rx_for_pub.borrow() {
+                                if shutting_down_for_pub.load(Ordering::SeqCst)
+                                    || *cancel_rx_for_pub.borrow()
+                                {
                                     publish_cancel.store(true, Ordering::SeqCst);
                                     anyhow::bail!("Publication cancelled");
                                 }
@@ -1640,8 +1632,9 @@ async fn handle_http(
                     }
                 });
                 let cancel_rx_for_pub = cancel_rx.clone();
+                let shutting_down_for_pub = Arc::clone(&bg_state.shutting_down_flag);
                 let diff_res = run_tracked_publish(&bg_state, move || {
-                    if *cancel_rx_for_pub.borrow() {
+                    if shutting_down_for_pub.load(Ordering::SeqCst) || *cancel_rx_for_pub.borrow() {
                         publish_cancel.store(true, Ordering::SeqCst);
                         anyhow::bail!("Publication cancelled");
                     }
