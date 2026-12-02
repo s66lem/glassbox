@@ -26,6 +26,14 @@ pub const STANDARD_OPT_OUT_ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
 ];
 
+fn plural<'a>(n: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if n == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
 /// Builds the combined opt-out environment map from standard opt-out variables plus optional
 /// user-provided `KEY=VALUE` overrides.
 pub fn build_opt_out_env(extra: &[(String, String)]) -> BTreeMap<String, String> {
@@ -49,6 +57,34 @@ pub fn parse_env_assignment(raw: &str) -> anyhow::Result<(String, String)> {
         anyhow::bail!("Invalid environment variable name in --opt-out-env: '{raw}'");
     }
     Ok((key.to_string(), v.to_string()))
+}
+
+/// Builds an `Inconclusive` verification entry when the opt-out re-run itself failed to execute
+/// or initialize, while preserving the completed baseline report.
+pub fn inconclusive_opt_out(
+    baseline: &TelemetryReport,
+    env_vars_applied: Vec<String>,
+    reason: String,
+) -> OptOutVerification {
+    let base_tel = baseline
+        .domains
+        .iter()
+        .filter(|d| d.category.is_telemetry_like())
+        .count();
+    OptOutVerification {
+        status: OptOutStatus::Inconclusive,
+        status_label: OptOutStatus::Inconclusive.label().to_string(),
+        summary: reason,
+        env_vars_applied,
+        baseline_requests: baseline.summary.total_requests,
+        opt_out_requests: 0,
+        baseline_telemetry_domains: base_tel,
+        opt_out_telemetry_domains: 0,
+        baseline_score: baseline.normal_summary.privacy_score,
+        opt_out_score: None,
+        silenced_domains: Vec::new(),
+        remaining_telemetry_domains: Vec::new(),
+    }
 }
 
 /// Compares a baseline capture report against an opt-out capture report to verify whether the
@@ -83,58 +119,55 @@ pub fn evaluate_opt_out(
     let base_score = baseline.normal_summary.privacy_score;
     let opt_score = opt_out.normal_summary.privacy_score;
 
-    let inconclusive = baseline.health == RunHealth::Failed
-        || opt_out.health == RunHealth::Failed
+    // Both runs must be completely healthy and fully inspected to draw a reliable opt-out verdict.
+    let inconclusive = baseline.health != RunHealth::Ok
+        || opt_out.health != RunHealth::Ok
+        || !baseline.bypassed_proxy_endpoints.is_empty()
         || !opt_out.bypassed_proxy_endpoints.is_empty()
+        || !baseline.tls_blocked_hosts.is_empty()
         || !opt_out.tls_blocked_hosts.is_empty();
 
     let (status, summary) = if inconclusive {
         (
             OptOutStatus::Inconclusive,
-            "Could not conclusively verify opt-out behavior because capture failed, was TLS-blocked, or bypassed the proxy.".to_string(),
+            "Could not conclusively verify opt-out behavior because baseline or opt-out capture was degraded, failed, TLS-blocked, or bypassed the proxy.".to_string(),
         )
-    } else if base_reqs == 0 && base_tel == 0 {
-        (
-            OptOutStatus::NotApplicable,
-            "App already stayed offline in baseline capture; opt-out verification not needed."
-                .to_string(),
-        )
-    } else if opt_reqs == 0 || (base_tel > 0 && opt_tel == 0) {
+    } else if base_tel == 0 {
+        let msg = if base_reqs == 0 {
+            "App already stayed offline in baseline capture; nothing to opt out of.".to_string()
+        } else {
+            "No telemetry domains detected in baseline capture; nothing to opt out of.".to_string()
+        };
+        (OptOutStatus::NotApplicable, msg)
+    } else if opt_tel == 0 {
         (
             OptOutStatus::Respected,
             format!(
-                "Opt-out respected: telemetry domains dropped {} -> {} and requests dropped {} -> {}.",
-                base_tel, opt_tel, base_reqs, opt_reqs
+                "Opt-out respected: telemetry domains dropped {base_tel} -> 0 and requests changed {base_reqs} -> {opt_reqs}."
             ),
         )
     } else if opt_tel < base_tel || opt_reqs < base_reqs || !silenced_domains.is_empty() {
         (
             OptOutStatus::PartiallyRespected,
             format!(
-                "Opt-out partially respected: requests changed {} -> {} and telemetry domains changed {} -> {} (still contacted: {}).",
-                base_reqs,
-                opt_reqs,
-                base_tel,
-                opt_tel,
-                if remaining_telemetry_domains.is_empty() {
-                    opt_domains.into_iter().collect::<Vec<_>>().join(", ")
-                } else {
-                    remaining_telemetry_domains.join(", ")
-                }
+                "Opt-out partially respected: telemetry domains changed {base_tel} -> {opt_tel} and requests changed {base_reqs} -> {opt_reqs} (still contacted: {}).",
+                remaining_telemetry_domains.join(", ")
             ),
         )
     } else {
         (
             OptOutStatus::Ignored,
             format!(
-                "Opt-out ignored: target still sent {} request(s) across {} telemetry domain(s) with standard opt-out variables enabled.",
-                opt_reqs, opt_tel
+                "Opt-out ignored: target still sent {opt_reqs} {} across {opt_tel} telemetry {} with standard opt-out variables enabled.",
+                plural(opt_reqs, "request", "requests"),
+                plural(opt_tel, "domain", "domains"),
             ),
         )
     };
 
     OptOutVerification {
         status,
+        status_label: status.label().to_string(),
         summary,
         env_vars_applied,
         baseline_requests: base_reqs,

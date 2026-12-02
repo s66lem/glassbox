@@ -8,9 +8,11 @@ use glassbox::capture::harness::{
 };
 use glassbox::capture::proxy::{GlassboxMitmProxy, MitmProxyOptions};
 use glassbox::classifier::disclosure::build_telemetry_report;
-use glassbox::decoder::payload::decode_request_body;
+use glassbox::decoder::payload::{decode_request_body, decode_request_body_for_path};
 use glassbox::har::build_har_log;
-use glassbox::opt_out::{build_opt_out_env, evaluate_opt_out, parse_env_assignment};
+use glassbox::opt_out::{
+    build_opt_out_env, evaluate_opt_out, inconclusive_opt_out, parse_env_assignment,
+};
 use glassbox::policy::{evaluate_policy, PrivacyPolicy};
 use glassbox::sarif::build_sarif_log;
 use glassbox::types::{
@@ -197,12 +199,12 @@ fn proxy_bypass_detection_degrades_report_withholds_score_and_triggers_policy_an
     assert_eq!(report.health, RunHealth::Degraded);
     assert_eq!(report.normal_summary.privacy_score, None);
     assert_eq!(report.normal_summary.privacy_grade, "—");
-    assert_eq!(report.normal_summary.grade_label, "Bypassed Proxy");
+    assert_eq!(report.normal_summary.grade_label, "Uninspected Connections");
     assert!(report
         .normal_summary
         .buckets
         .iter()
-        .any(|b| b.title == "Bypassed Proxy"));
+        .any(|b| b.title == "Uninspected Connections"));
 
     // Policy denyProxyBypass catches it
     let policy = PrivacyPolicy {
@@ -550,6 +552,10 @@ async fn interactive_recording_stop_signal_finalizes_report_cleanly() {
     assert!(res.manifest_path.exists());
     assert_eq!(res.manifest.scenarios.len(), 1);
     assert!(!res.manifest.scenarios[0].timed_out);
+    assert!(res.manifest.scenarios[0].user_stopped);
+    assert_eq!(res.manifest.scenarios[0].exit_code, None);
+    let rep = build_telemetry_report(&res.manifest, &res.records);
+    assert_eq!(rep.health, RunHealth::Ok);
 }
 
 #[test]
@@ -603,12 +609,17 @@ fn har_12_export_redacts_all_credentials_and_validates_schema() {
 fn container_sandbox_args_hardening_and_validation() {
     let mut extra = BTreeMap::new();
     extra.insert("DO_NOT_TRACK".into(), "1".into());
+    // Attempted proxy/CA env override must be ignored
+    extra.insert("HTTP_PROXY".into(), "http://evil.invalid:9999".into());
+    extra.insert("NO_PROXY".into(), "*".into());
     let args = build_container_run_args(
         SandboxMode::Docker,
         "node:22-alpine",
         Path::new("/tmp/ca.pem"),
         Path::new("/tmp/work"),
         45678,
+        "glassbox-test123",
+        Some("secret42"),
         &extra,
         "node",
         &["-v".into()],
@@ -616,13 +627,19 @@ fn container_sandbox_args_hardening_and_validation() {
     .unwrap();
 
     assert!(args.contains(&"--rm".to_string()));
+    assert!(args.contains(&"--name".to_string()));
+    assert!(args.contains(&"glassbox-test123".to_string()));
+    assert!(args.contains(&"--user".to_string()));
+    assert!(args.contains(&"65532:65532".to_string()));
     assert!(args.contains(&"--cap-drop=ALL".to_string()));
     assert!(args.contains(&"--security-opt=no-new-privileges:true".to_string()));
     assert!(args.contains(&"--read-only".to_string()));
     assert!(args.contains(&"--pids-limit=256".to_string()));
-    assert!(args.iter().any(|a| a.ends_with(":/etc/glassbox/ca.pem:ro")));
-    assert!(args.contains(&"HTTP_PROXY=http://host.docker.internal:45678".to_string()));
+    assert!(args.iter().any(|a| a.contains("dst=/etc/glassbox/ca.pem,readonly")));
+    assert!(args.contains(&"HTTP_PROXY=http://glassbox:secret42@host.docker.internal:45678".to_string()));
     assert!(args.contains(&"DO_NOT_TRACK=1".to_string()));
+    assert!(!args.iter().any(|a| a.contains("evil.invalid")));
+    assert!(!args.contains(&"NO_PROXY=*".to_string()));
 
     // Flag-injected image names are rejected
     assert!(build_container_run_args(
@@ -631,6 +648,8 @@ fn container_sandbox_args_hardening_and_validation() {
         Path::new("/tmp/ca.pem"),
         Path::new("/tmp/work"),
         45678,
+        "glassbox-test123",
+        None,
         &BTreeMap::new(),
         "sh",
         &[],
@@ -722,5 +741,303 @@ async fn ui_har_and_interactive_stop_endpoints_enforce_auth() {
     s.read_to_string(&mut raw).await.unwrap();
     assert!(raw.starts_with("HTTP/1.1 404"), "expected 404 for unknown job, got: {raw}");
 
+    srv.stop().await;
+}
+
+#[test]
+fn har_redaction_closes_depth_cookie_url_otlp_text_and_error_bypasses() {
+    // 1. Deeply nested secret (>16 levels) fails closed
+    let mut deep = json!({ "password": "DeepSecretPassword999" });
+    for _ in 0..20 {
+        deep = json!({ "nested": deep });
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    headers.insert(
+        "cookie".into(),
+        "session=CookieSecretValue888; cb=https://a.example/?code=123456".into(),
+    );
+    let b64_query_secret =
+        STANDARD.encode(br#"{"api_key":"B64QuerySecret777","event":"click"}"#);
+    let mut rec = make_record(
+        "api.example.com",
+        "/hooks/sk-proj-PathSecretValue666666",
+        &format!("session_token=QuerySessionSecret555&q=ghp_QueryTokenSecret444444&data={b64_query_secret}"),
+        headers,
+        &serde_json::to_vec(&deep).unwrap(),
+    );
+    rec.url = format!(
+        "https://api.example.com/hooks/sk-proj-PathSecretValue666666?session_token=QuerySessionSecret555&q=ghp_QueryTokenSecret444444&data={b64_query_secret}"
+    );
+    rec.error = Some("Upstream rejected Bearer ErrorHeaderSecret333333".into());
+
+    // 2. OTLP `{key, value}` attribute with credential key
+    let mut otlp_headers = BTreeMap::new();
+    otlp_headers.insert("content-type".into(), "application/json".into());
+    let otlp_rec = make_record(
+        "otel.example.com",
+        "/v1/traces",
+        "",
+        otlp_headers,
+        br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"api_key","value":{"stringValue":"OtelAttrSecret222"}}]}}]}"#,
+    );
+
+    // 3. Unstructured text body with inline password=
+    let mut txt_headers = BTreeMap::new();
+    txt_headers.insert("content-type".into(), "text/plain".into());
+    let txt_rec = make_record(
+        "logs.example.com",
+        "/log",
+        "",
+        txt_headers,
+        b"login failed password=InlineTextSecret111 ok",
+    );
+
+    let har = build_har_log(None, &[rec, otlp_rec, txt_rec]);
+    let s = serde_json::to_string(&har).unwrap();
+    for secret in [
+        "DeepSecretPassword999",
+        "CookieSecretValue888",
+        "B64QuerySecret777",
+        "PathSecretValue666666",
+        "QuerySessionSecret555",
+        "QueryTokenSecret444444",
+        "ErrorHeaderSecret333333",
+        "OtelAttrSecret222",
+        "InlineTextSecret111",
+    ] {
+        assert!(!s.contains(secret), "HAR leaked secret '{secret}': {s}");
+    }
+}
+
+#[tokio::test]
+async fn container_proxy_enforces_proxy_auth_and_blocks_private_ssrf() {
+    let auth_header = format!("Basic {}", STANDARD.encode("glassbox:unit-secret-xyz"));
+    let proxy = GlassboxMitmProxy::start(MitmProxyOptions {
+        required_proxy_auth: Some(auth_header.clone()),
+        block_private_upstreams: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Missing Proxy-Authorization -> 407
+    let mut c1 = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+    c1.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r1 = String::new();
+    c1.read_to_string(&mut r1).await.unwrap();
+    assert!(r1.starts_with("HTTP/1.1 407"), "expected 407, got: {r1}");
+
+    // 2. Valid auth targeting host loopback on another port -> 403 SSRF block
+    let mut c2 = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+    c2.write_all(
+        format!(
+            "GET http://127.0.0.1:9/admin HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Authorization: {auth_header}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = String::new();
+    c2.read_to_string(&mut r2).await.unwrap();
+    assert!(r2.starts_with("HTTP/1.1 403"), "expected 403 SSRF block, got: {r2}");
+
+    // 3. Valid auth CONNECT targeting cloud metadata 169.254.169.254 -> 403 SSRF block
+    let mut c3 = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+    c3.write_all(
+        format!(
+            "CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\nProxy-Authorization: {auth_header}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut r3 = [0u8; 512];
+    let n3 = c3.read(&mut r3).await.unwrap();
+    let r3s = String::from_utf8_lossy(&r3[..n3]);
+    assert!(r3s.starts_with("HTTP/1.1 403"), "expected 403 on metadata CONNECT, got: {r3s}");
+
+    let _ = proxy.stop().await;
+}
+
+#[test]
+fn opt_out_edge_cases_cover_unhealthy_baseline_non_telemetry_early_exit_and_failure() {
+    let mf = sample_manifest("edge-app", "1.0.0");
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+
+    // 1. Baseline with non-telemetry domain (update check / generic API, 0 telemetry domains) -> NotApplicable
+    let non_tel = make_record("api.example.com", "/version", "", headers.clone(), br#"{"v":1}"#);
+    let base_non_tel = build_telemetry_report(&mf, &[non_tel]);
+    let na = evaluate_opt_out(&base_non_tel, &base_non_tel, vec!["DO_NOT_TRACK".into()]);
+    assert_eq!(na.status, OptOutStatus::NotApplicable);
+    assert!(!na.status_label.is_empty());
+
+    // 2. Unhealthy baseline (truncated) -> Inconclusive
+    let tel_rec = make_record(
+        "us.i.posthog.com",
+        "/capture",
+        "",
+        headers,
+        br#"{"distinct_id":"u1"}"#,
+    );
+    let mut trunc_mf = mf.clone();
+    trunc_mf.truncated_records = 3;
+    let base_degraded = build_telemetry_report(&trunc_mf, std::slice::from_ref(&tel_rec));
+    let clean_silent = build_telemetry_report(&mf, &[]);
+    let inc1 = evaluate_opt_out(&base_degraded, &clean_silent, vec!["DO_NOT_TRACK".into()]);
+    assert_eq!(inc1.status, OptOutStatus::Inconclusive);
+
+    // 3. Opt-out run that exited early / degraded with 0 requests -> Inconclusive (NEVER Respected!)
+    let mut early_mf = mf.clone();
+    early_mf.scenarios.push(glassbox::types::ScenarioRunSummary {
+        name: "audit".into(),
+        command: "app".into(),
+        started_at: "2026-12-01T00:00:00Z".into(),
+        duration_ms: 10,
+        exit_code: Some(1),
+        timed_out: false,
+        user_stopped: false,
+    });
+    let base_ok = build_telemetry_report(&mf, &[tel_rec]);
+    let opt_failed = build_telemetry_report(&early_mf, &[]);
+    let inc2 = evaluate_opt_out(&base_ok, &opt_failed, vec!["DO_NOT_TRACK".into()]);
+    assert_eq!(inc2.status, OptOutStatus::Inconclusive);
+
+    // 4. Helper when opt-out run itself fails to spawn
+    let inc3 = inconclusive_opt_out(&base_ok, vec!["DO_NOT_TRACK".into()], "spawn failed".into());
+    assert_eq!(inc3.status, OptOutStatus::Inconclusive);
+    assert_eq!(inc3.status_label, "Opt-out inconclusive");
+    assert_eq!(inc3.baseline_telemetry_domains, 1);
+}
+
+#[test]
+fn otlp_metrics_gauge_zero_attr_and_decoder_strictness() {
+    // 1. OTLP ExportMetricsServiceRequest with Gauge -> NumberDataPoint -> attributes (field 7)
+    let mut dp = Vec::new();
+    pb_bytes(7, &pb_otlp_kv_string("user.email", "metric@example.com"), &mut dp);
+    let mut gauge = Vec::new();
+    pb_bytes(1, &dp, &mut gauge);
+    let mut metric = Vec::new();
+    pb_bytes(1, b"cli.runs", &mut metric);
+    pb_bytes(5, &gauge, &mut metric);
+    let mut scope_metrics = Vec::new();
+    pb_bytes(2, &metric, &mut scope_metrics);
+    let mut res_metrics = Vec::new();
+    pb_bytes(2, &scope_metrics, &mut res_metrics);
+    let mut req = Vec::new();
+    pb_bytes(1, &res_metrics, &mut req);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".into(), "application/x-protobuf".into());
+    let dec = decode_request_body_for_path(&req, &headers, Some("/v1/metrics"));
+    assert_eq!(dec.format, PayloadFormat::OtlpProtobuf);
+    let mf = sample_manifest("otel-metrics", "1.0.0");
+    let rec = make_record("otel.example.com", "/v1/metrics", "", headers.clone(), &req);
+    let rep = build_telemetry_report(&mf, &[rec]);
+    assert!(rep
+        .fields
+        .iter()
+        .any(|f| f.path == "otel.user.email" && f.category == FieldRiskCategory::UserIdentity));
+
+    // 2. Valid 0-attribute OTLP Trace on /v1/traces still decodes as OtlpProtobuf
+    let mut span = Vec::new();
+    pb_bytes(5, b"empty.span", &mut span);
+    let mut ss = Vec::new();
+    pb_bytes(2, &span, &mut ss);
+    let mut rs = Vec::new();
+    pb_bytes(2, &ss, &mut rs);
+    let mut empty_trace = Vec::new();
+    pb_bytes(1, &rs, &mut empty_trace);
+    let dec_zero = decode_request_body_for_path(&empty_trace, &headers, Some("/v1/traces"));
+    assert_eq!(dec_zero.format, PayloadFormat::OtlpProtobuf);
+
+    // 3. Declared application/cbor scalar succeeds; malformed declared application/cbor returns Binary (not Text!)
+    let mut cbor_h = BTreeMap::new();
+    cbor_h.insert("content-type".into(), "application/cbor".into());
+    let dec_scalar = decode_request_body(&[0x18, 0x2a], &cbor_h); // uint 42
+    assert_eq!(dec_scalar.format, PayloadFormat::Cbor);
+    assert_eq!(dec_scalar.structured.unwrap(), 42);
+
+    let dec_bad_cbor = decode_request_body(b"plain ascii text not cbor", &cbor_h);
+    assert_eq!(dec_bad_cbor.format, PayloadFormat::Binary);
+    assert!(!dec_bad_cbor.decode_warnings.is_empty());
+
+    // 4. Protobuf 10th-byte varint overflow is rejected
+    let overflow_varint = [0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+    let dec_ovf = decode_request_body(&overflow_varint, &headers);
+    assert_eq!(dec_ovf.format, PayloadFormat::Binary);
+}
+
+#[tokio::test]
+async fn cancel_wins_over_simultaneous_stop_and_ui_rejects_interactive_opt_out() {
+    let tmp = TempDir::new().unwrap();
+    let (cmd, args) = if cfg!(target_os = "windows") {
+        (
+            "powershell".to_string(),
+            vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 30".into()],
+        )
+    } else {
+        ("sleep".to_string(), vec!["30".into()])
+    };
+    let profile = TargetProfile {
+        slug: "race-demo".into(),
+        name: "Race Demo".into(),
+        kind: TargetKind::Cli,
+        description: "Cancel vs Stop test".into(),
+        homepage: None,
+        versions: vec![TargetVersionSpec {
+            version: "1.0.0".into(),
+            npm_package: None,
+            bin: None,
+            command: Some(cmd),
+            electron: false,
+            env: BTreeMap::new(),
+        }],
+        scenarios: vec![TargetScenarioSpec {
+            name: "interactive".into(),
+            command: None,
+            args,
+            timeout_ms: Some(30_000),
+            idle_hold_ms: None,
+            interactive: true,
+            fixture_files: BTreeMap::new(),
+        }],
+    };
+    let (_cancel_tx, cancel_rx) = watch::channel(true);
+    let (_stop_tx, stop_rx) = watch::channel(true);
+    let res = run_clean_room_capture_with_options(
+        &profile,
+        &profile.versions[0],
+        tmp.path(),
+        CaptureOptions {
+            cancel_rx: Some(cancel_rx),
+            stop_rx: Some(stop_rx),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(res.is_err(), "cancel_rx must take precedence over stop_rx");
+
+    // UI rejects interactive + verifyOptOut with 400
+    let mut srv = start_ui_server(tmp.path().to_path_buf(), 0).await.unwrap();
+    let addr = format!("127.0.0.1:{}", srv.port);
+    let body = r#"{"command":"node","args":["-v"],"interactive":true,"verifyOptOut":true}"#;
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /api/audit HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Glassbox-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            srv.token,
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).await.unwrap();
+    assert!(raw.starts_with("HTTP/1.1 400"), "expected 400, got: {raw}");
     srv.stop().await;
 }

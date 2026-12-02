@@ -173,7 +173,7 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
         ));
     }
     for ep in &report.bypassed_proxy_endpoints {
-        let dest = format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port);
+        let dest = ep.display_endpoint();
         results.push(finding(
             PROXY_BYPASS_RULE,
             "warning",

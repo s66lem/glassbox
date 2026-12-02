@@ -3,10 +3,10 @@ use crate::capture::harness::{
 };
 use crate::capture::proxy::OnRecordCallback;
 use crate::classifier::disclosure::build_telemetry_report;
-use crate::decoder::payload::{decode_query_string, decode_request_body};
+use crate::decoder::payload::{decode_query_string, decode_request_body_for_path};
 use crate::diff::engine::diff_telemetry_reports;
-use crate::har::build_har_log;
-use crate::opt_out::{build_opt_out_env, evaluate_opt_out};
+use crate::har::build_har_log_with_note;
+use crate::opt_out::{build_opt_out_env, evaluate_opt_out, inconclusive_opt_out};
 use crate::site::{
     deduplicate_diffs, deduplicate_reports, delete_report_and_rebuild, publish_diff,
     publish_profile_diffs_and_site, publish_report,
@@ -66,6 +66,8 @@ struct UiJob {
     live_packets: Vec<LivePacket>,
     #[serde(default)]
     interactive: bool,
+    #[serde(default)]
+    stopping: bool,
     result_slug: Option<String>,
     result_version: Option<String>,
 }
@@ -690,7 +692,7 @@ fn load_inspected_records(
                 .decode(&rec.request_body_base64)
                 .unwrap_or_default()
         };
-        let dec = decode_request_body(&raw_body, &rec.request_headers);
+        let dec = decode_request_body_for_path(&raw_body, &rec.request_headers, Some(&rec.path));
         let q = decode_query_string(&rec.query);
         let proc_label = match (&rec.process.name, rec.process.pid) {
             (Some(n), Some(p)) => format!("{n} (pid {p})"),
@@ -796,12 +798,15 @@ fn load_har_for_snapshot(
     expected_run_id: Option<&str>,
     expected_captured_at: Option<&str>,
 ) -> Option<serde_json::Value> {
+    const MAX_UI_HAR_BYTES: usize = 32 * 1024 * 1024;
     let path =
         find_capture_records_path(root, slug, version, expected_run_id, expected_captured_at)?;
     let file = File::open(&path).ok()?;
     let reader = BufReader::new(file);
     let mut records = Vec::new();
-    for line in reader.lines().take(2000) {
+    let mut bytes_read = 0usize;
+    let mut truncated_count = 0usize;
+    for line in reader.lines() {
         let Ok(line) = line else {
             continue;
         };
@@ -809,15 +814,38 @@ fn load_har_for_snapshot(
         if trimmed.is_empty() {
             continue;
         }
+        bytes_read = bytes_read.saturating_add(trimmed.len());
+        if bytes_read > MAX_UI_HAR_BYTES {
+            truncated_count += 1;
+            continue;
+        }
         if let Ok(rec) = serde_json::from_str::<CaptureRecord>(trimmed) {
             records.push(rec);
         }
     }
-    let manifest = path
-        .parent()
-        .and_then(|dir| File::open(dir.join("manifest.json")).ok())
-        .and_then(|f| serde_json::from_reader::<_, CaptureManifest>(BufReader::new(f)).ok());
-    Some(build_har_log(manifest.as_ref(), &records))
+    let pinned_manifest = path.parent().and_then(|dir| {
+        if let Some(rid) = expected_run_id {
+            let safe_rid = safe_path_segment(rid);
+            if let Ok(f) = File::open(dir.join(format!("manifest-{safe_rid}.json"))) {
+                if let Ok(mf) = serde_json::from_reader::<_, CaptureManifest>(BufReader::new(f)) {
+                    return Some(mf);
+                }
+            }
+        }
+        File::open(dir.join("manifest.json"))
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, CaptureManifest>(BufReader::new(f)).ok())
+    });
+    let note = (truncated_count > 0).then(|| {
+        format!(
+            "Truncated in UI export at 32 MiB budget ({truncated_count} additional record(s) omitted; use `glassbox export` CLI for full file)"
+        )
+    });
+    Some(build_har_log_with_note(
+        pinned_manifest.as_ref(),
+        &records,
+        note.as_deref(),
+    ))
 }
 
 /// Runs a blocking report/diff/site publication on Tokio's blocking pool while tracking the
@@ -913,13 +941,27 @@ async fn handle_http(
 
     if method == Method::GET && path == "/api/state" {
         let root = state.root.clone();
-        let (reports, diffs, profiles) = tokio::task::spawn_blocking(move || {
+        let (reports, diffs, profiles, capture_keys) = tokio::task::spawn_blocking(move || {
             let reports: Vec<TelemetryReport> =
                 deduplicate_reports(collect_json(&root.join("data").join("reports")));
+            let capture_keys: Vec<String> = reports
+                .iter()
+                .filter(|r| {
+                    find_capture_records_path(
+                        &root,
+                        &r.app_slug,
+                        &r.version,
+                        r.run_id.as_deref(),
+                        Some(&r.captured_at),
+                    )
+                    .is_some()
+                })
+                .map(|r| format!("{}\0{}", r.app_slug, r.version))
+                .collect();
             let diffs: Vec<VersionDiff> =
                 deduplicate_diffs(collect_json(&root.join("data").join("diffs")));
             let profiles = load_profiles(&root);
-            (reports, diffs, profiles)
+            (reports, diffs, profiles, capture_keys)
         })
         .await
         .unwrap_or_default();
@@ -937,6 +979,7 @@ async fn handle_http(
                 "diffs": diffs,
                 "profiles": profiles,
                 "jobs": jobs,
+                "captureKeys": capture_keys,
                 "nativePicker": state.desktop_mode && cfg!(target_os = "windows"),
             }),
         ));
@@ -1126,6 +1169,8 @@ async fn handle_http(
                     .unwrap_or(false);
                 return if signaled {
                     update_job(&state, job_id, |j| {
+                        j.interactive = false;
+                        j.stopping = true;
                         j.message = "Stopping recording and building report...".to_string();
                     });
                     Ok(json_resp(StatusCode::OK, &serde_json::json!({ "stopped": true })))
@@ -1182,6 +1227,13 @@ async fn handle_http(
                     "Command cannot be empty",
                 ));
             }
+            if payload.interactive && payload.verify_opt_out {
+                return Ok(text_resp(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    "Interactive recording cannot be combined with automated opt-out verification",
+                ));
+            }
             let capped_hold_ms = payload.hold_ms.map(|h| h.min(300_000));
             let inferred_name = Path::new(&payload.command)
                 .file_stem()
@@ -1224,6 +1276,7 @@ async fn handle_http(
                 request_count: 0,
                 live_packets: Vec::new(),
                 interactive: is_interactive,
+                stopping: false,
                 result_slug: None,
                 result_version: None,
             };
@@ -1290,6 +1343,7 @@ async fn handle_http(
                         if verify_opt_out {
                             update_job(&bg_state, &bg_job_id, |j| {
                                 j.interactive = false;
+                                j.stopping = false;
                                 j.message = "Verifying telemetry opt-out (re-running with DO_NOT_TRACK=1 and standard disable vars)...".to_string();
                             });
                             let opt_env = build_opt_out_env(&[]);
@@ -1301,23 +1355,57 @@ async fn handle_http(
                             for sc in &mut opt_profile.scenarios {
                                 sc.interactive = false;
                             }
-                            if let Ok(opt_temp) = tempfile::TempDir::new() {
-                                if let Ok(opt_cap) = run_clean_room_capture_with_options(
-                                    &opt_profile,
-                                    &opt_version,
-                                    opt_temp.path(),
-                                    CaptureOptions {
-                                        on_record: None,
-                                        cancel_rx: Some(cancel_rx),
-                                        ..Default::default()
-                                    },
-                                )
-                                .await
-                                {
-                                    let opt_rep =
-                                        build_telemetry_report(&opt_cap.manifest, &opt_cap.records);
-                                    report.opt_out_verification =
-                                        Some(evaluate_opt_out(&report, &opt_rep, applied_keys));
+                            match tempfile::TempDir::new() {
+                                Ok(opt_temp) => {
+                                    let opt_res = run_clean_room_capture_with_options(
+                                        &opt_profile,
+                                        &opt_version,
+                                        opt_temp.path(),
+                                        CaptureOptions {
+                                            on_record: None,
+                                            cancel_rx: Some(cancel_rx.clone()),
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                    let _ = opt_temp.close();
+                                    if *cancel_rx.borrow() {
+                                        update_job(&bg_state, &bg_job_id, |j| {
+                                            j.status = "error".into();
+                                            j.interactive = false;
+                                            j.stopping = false;
+                                            j.message = "Capture cancelled during opt-out verification".into();
+                                        });
+                                        clear_job_cancel(&bg_state, &bg_job_id);
+                                        return;
+                                    }
+                                    match opt_res {
+                                        Ok(opt_cap) => {
+                                            let opt_rep = build_telemetry_report(
+                                                &opt_cap.manifest,
+                                                &opt_cap.records,
+                                            );
+                                            report.opt_out_verification = Some(evaluate_opt_out(
+                                                &report,
+                                                &opt_rep,
+                                                applied_keys,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            report.opt_out_verification = Some(inconclusive_opt_out(
+                                                &report,
+                                                applied_keys,
+                                                format!("Opt-out re-run failed: {err}"),
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    report.opt_out_verification = Some(inconclusive_opt_out(
+                                        &report,
+                                        applied_keys,
+                                        format!("Opt-out verification setup failed: {err}"),
+                                    ));
                                 }
                             }
                         }
@@ -1333,6 +1421,7 @@ async fn handle_http(
                                 update_job(&bg_state, &bg_job_id, |j| {
                                     j.status = "done".into();
                                     j.interactive = false;
+                                    j.stopping = false;
                                     j.message = report.normal_summary.caught_line.clone();
                                     j.result_slug = Some(report.app_slug.clone());
                                     j.result_version = Some(report.version.clone());
@@ -1342,6 +1431,7 @@ async fn handle_http(
                                 update_job(&bg_state, &bg_job_id, |j| {
                                     j.status = "error".into();
                                     j.interactive = false;
+                                    j.stopping = false;
                                     j.message = format!("Failed to save report: {err}");
                                 });
                             }
@@ -1351,6 +1441,7 @@ async fn handle_http(
                         update_job(&bg_state, &bg_job_id, |j| {
                             j.status = "error".into();
                             j.interactive = false;
+                            j.stopping = false;
                             j.message = format!("Capture failed: {err}");
                         });
                     }
@@ -1417,6 +1508,7 @@ async fn handle_http(
                 request_count: 0,
                 live_packets: Vec::new(),
                 interactive: false,
+                stopping: false,
                 result_slug: None,
                 result_version: None,
             };

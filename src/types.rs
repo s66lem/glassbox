@@ -105,6 +105,8 @@ pub struct ScenarioRunSummary {
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    #[serde(default)]
+    pub user_stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,6 +138,16 @@ pub struct ProxyBypassEndpoint {
     pub process_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+}
+
+impl ProxyBypassEndpoint {
+    pub fn display_endpoint(&self) -> String {
+        if self.remote_addr.contains(':') && !self.remote_addr.starts_with('[') {
+            format!("{}:[{}]:{}", self.protocol, self.remote_addr, self.remote_port)
+        } else {
+            format!("{}:{}:{}", self.protocol, self.remote_addr, self.remote_port)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +186,8 @@ impl OptOutStatus {
 #[serde(rename_all = "camelCase")]
 pub struct OptOutVerification {
     pub status: OptOutStatus,
+    #[serde(default)]
+    pub status_label: String,
     pub summary: String,
     pub env_vars_applied: Vec<String>,
     pub baseline_requests: usize,

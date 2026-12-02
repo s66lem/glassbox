@@ -271,6 +271,12 @@ pub struct MitmProxyOptions {
     pub max_spool_bytes: Option<usize>,
     /// Optional bind address override (defaults to `127.0.0.1:0`; container sandbox mode may bind `0.0.0.0:0`).
     pub bind_addr: Option<SocketAddr>,
+    /// Optional required `Proxy-Authorization` header value (e.g. `Basic <base64>`), enforced
+    /// with constant-time comparison when the proxy binds non-loopback in container mode.
+    pub required_proxy_auth: Option<String>,
+    /// Block upstream connections to loopback, link-local/metadata, RFC1918, and IPv6 ULA targets
+    /// (enabled automatically in container sandbox mode to prevent host/LAN SSRF).
+    pub block_private_upstreams: bool,
 }
 
 /// Unified byte-bounded record sink: in-memory records and optional JSONL spool stay 1:1
@@ -317,6 +323,8 @@ struct ProxyState {
     workers: Mutex<Vec<JoinHandle<()>>>,
     on_record: Option<OnRecordCallback>,
     shutdown_rx: watch::Receiver<bool>,
+    required_proxy_auth: Option<String>,
+    block_private_upstreams: bool,
 }
 
 impl ProxyState {
@@ -478,6 +486,8 @@ impl GlassboxMitmProxy {
             workers: Mutex::new(Vec::new()),
             on_record: options.on_record,
             shutdown_rx,
+            required_proxy_auth: options.required_proxy_auth,
+            block_private_upstreams: options.block_private_upstreams,
         });
 
         let accept_state = Arc::clone(&state);
@@ -686,13 +696,71 @@ fn is_self_proxy_loop(host: &str, port: u16, proxy_port: u16) -> bool {
     false
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_proxy_auth(headers: &HeaderMap, required: Option<&str>) -> bool {
+    let Some(expected) = required else {
+        return true;
+    };
+    headers
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|actual| constant_time_eq(actual.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_metadata_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
 async fn resolve_and_validate_upstream(
     host: &str,
     port: u16,
     proxy_port: u16,
+    block_private: bool,
 ) -> std::result::Result<Vec<SocketAddr>, UpstreamDialError> {
     if is_self_proxy_loop(host, port, proxy_port) {
         return Err(UpstreamDialError::SelfLoop);
+    }
+    let clean_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if block_private && clean_host.eq_ignore_ascii_case("localhost") {
+        return Err(UpstreamDialError::PrivateBlocked(format!(
+            "Blocked private/host upstream {host}:{port} in container sandbox mode"
+        )));
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
@@ -710,11 +778,17 @@ async fn resolve_and_validate_upstream(
     {
         return Err(UpstreamDialError::SelfLoop);
     }
+    if block_private && addrs.iter().any(|a| is_private_or_metadata_ip(a.ip())) {
+        return Err(UpstreamDialError::PrivateBlocked(format!(
+            "Blocked private/loopback/metadata upstream {host}:{port} in container sandbox mode"
+        )));
+    }
     Ok(addrs)
 }
 
 enum UpstreamDialError {
     SelfLoop,
+    PrivateBlocked(String),
     Other(String),
 }
 
@@ -764,6 +838,9 @@ fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in headers {
         let key = k.as_str().to_ascii_lowercase();
+        if key == "proxy-authorization" {
+            continue;
+        }
         if let Ok(val) = v.to_str() {
             out.entry(key)
                 .and_modify(|existing: &mut String| {
@@ -878,10 +955,21 @@ impl WsClientInspector {
                     }
                     let b0 = self.hdr_buf[0];
                     let b1 = self.hdr_buf[1];
+                    // Reject reserved extension bits (e.g. permessage-deflate RSV1) so compressed
+                    // or unknown extension frames are never misreported as plaintext UTF-8.
+                    if (b0 & 0x70) != 0 {
+                        self.corrupted = true;
+                        return;
+                    }
                     let fin = (b0 & 0x80) != 0;
                     let opcode = b0 & 0x0f;
                     let masked = (b1 & 0x80) != 0;
                     let len7 = b1 & 0x7f;
+                    let is_control = (opcode & 0x08) != 0;
+                    if is_control && (!fin || len7 >= 126) {
+                        self.corrupted = true;
+                        return;
+                    }
                     let ext_len_bytes = match len7 {
                         126 => 2usize,
                         127 => 8usize,
@@ -922,10 +1010,14 @@ impl WsClientInspector {
                     };
                     self.hdr_buf.clear();
 
-                    let is_control = (opcode & 0x08) != 0;
                     if !is_control {
                         match opcode {
                             1 | 2 => {
+                                // RFC 6455 §5.4: a new data frame cannot start mid-fragmentation.
+                                if self.msg_opcode.is_some() {
+                                    self.corrupted = true;
+                                    return;
+                                }
                                 self.msg_opcode = Some(opcode);
                                 self.msg_buf.clear();
                                 self.msg_overflowed = false;
@@ -1012,17 +1104,19 @@ impl WsClientInspector {
 
         let mut headers = BTreeMap::new();
         let (opcode_label, content_type) = if opcode == 1 {
-            let trimmed = std::str::from_utf8(&payload)
-                .map(str::trim)
-                .unwrap_or("");
-            let ct = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-            {
-                "application/json"
+            if let Ok(text) = std::str::from_utf8(&payload) {
+                let trimmed = text.trim();
+                let ct = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                {
+                    "application/json"
+                } else {
+                    "text/plain; charset=utf-8"
+                };
+                ("text", ct)
             } else {
-                "text/plain; charset=utf-8"
-            };
-            ("text", ct)
+                ("binary", "application/octet-stream")
+            }
         } else {
             ("binary", "application/octet-stream")
         };
@@ -1059,6 +1153,8 @@ impl WsClientInspector {
 
 async fn relay_upgrade(downstream: OnUpgrade, upstream: OnUpgrade, ctx: WsRelayContext) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+    const WS_HALF_CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
     let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) else {
         return;
@@ -1070,26 +1166,57 @@ async fn relay_upgrade(downstream: OnUpgrade, upstream: OnUpgrade, ctx: WsRelayC
         let mut inspector = WsClientInspector::new();
         let mut buf = [0u8; 8192];
         loop {
-            match down_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if up_write.write_all(&buf[..n]).await.is_err() {
+            match tokio::time::timeout(WS_IDLE_TIMEOUT, down_read.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    inspector.feed(&buf[..n], &ctx);
+                    if tokio::time::timeout(Duration::from_secs(15), up_write.write_all(&buf[..n]))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
                         break;
                     }
-                    inspector.feed(&buf[..n], &ctx);
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(_) => break,
             }
         }
-        let _ = up_write.shutdown().await;
+        let _ = tokio::time::timeout(WS_HALF_CLOSE_DRAIN, up_write.shutdown()).await;
     };
 
     let s2c = async {
-        let _ = tokio::io::copy(&mut up_read, &mut down_write).await;
-        let _ = down_write.shutdown().await;
+        let mut buf = [0u8; 8192];
+        loop {
+            match tokio::time::timeout(WS_IDLE_TIMEOUT, up_read.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if tokio::time::timeout(
+                        Duration::from_secs(15),
+                        down_write.write_all(&buf[..n]),
+                    )
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        let _ = tokio::time::timeout(WS_HALF_CLOSE_DRAIN, down_write.shutdown()).await;
     };
 
-    let _ = tokio::join!(c2s, s2c);
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
+    tokio::select! {
+        _ = &mut c2s => {
+            let _ = tokio::time::timeout(WS_HALF_CLOSE_DRAIN, s2c).await;
+        }
+        _ = &mut s2c => {
+            let _ = tokio::time::timeout(WS_HALF_CLOSE_DRAIN, c2s).await;
+        }
+    }
 }
 
 async fn handle_outer_request(
@@ -1097,6 +1224,18 @@ async fn handle_outer_request(
     conn_proc: Arc<ProcessAttribution>,
     state: Arc<ProxyState>,
 ) -> std::result::Result<Response<ChannelBody>, hyper::Error> {
+    if !check_proxy_auth(req.headers(), state.required_proxy_auth.as_deref()) {
+        let resp = Response::builder()
+            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            .header("proxy-authenticate", "Basic realm=\"Glassbox\"")
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(ChannelBody::from_bytes(Bytes::from_static(
+                b"Proxy authentication required",
+            )))
+            .unwrap_or_else(|_| Response::new(ChannelBody::empty()));
+        return Ok(resp);
+    }
+
     if req.method() == Method::CONNECT {
         let authority = req
             .uri()
@@ -1110,6 +1249,13 @@ async fn handle_outer_request(
                 StatusCode::LOOP_DETECTED,
                 "Refusing proxy self-loop connection",
             ));
+        }
+        if state.block_private_upstreams {
+            if let Err(UpstreamDialError::PrivateBlocked(msg)) =
+                resolve_and_validate_upstream(&host, port, state.proxy_port, true).await
+            {
+                return Ok(plain_response(StatusCode::FORBIDDEN, msg));
+            }
         }
 
         let tunnel_state = Arc::clone(&state);
@@ -1956,6 +2102,13 @@ async fn forward_and_capture(
                 "Refusing proxy self-loop request (resolved to proxy loopback)",
             )
         }
+        Ok(Err(UpstreamDialError::PrivateBlocked(err))) => {
+            if let Some(rec) = guard.record_mut() {
+                rec.error = Some(err.clone());
+            }
+            guard.finish_now();
+            plain_response(StatusCode::FORBIDDEN, err)
+        }
         Ok(Err(UpstreamDialError::Other(err))) => {
             if let Some(rec) = guard.record_mut() {
                 rec.error = Some(err.clone());
@@ -2045,6 +2198,9 @@ async fn send_upstream_headers(
                 .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             req.headers_mut()
                 .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            // Strip permessage-deflate negotiation so frames stay inspectable plaintext/binary.
+            req.headers_mut()
+                .remove(HeaderName::from_static("sec-websocket-extensions"));
         }
         Ok(req)
     };
@@ -2069,7 +2225,13 @@ async fn send_upstream_headers(
         port,
     } = target;
     let port = *port;
-    let addrs = resolve_and_validate_upstream(connect_host, port, state.proxy_port).await?;
+    let addrs = resolve_and_validate_upstream(
+        connect_host,
+        port,
+        state.proxy_port,
+        state.block_private_upstreams,
+    )
+    .await?;
     let tcp = TcpStream::connect(addrs.as_slice()).await.map_err(|e| {
         UpstreamDialError::Other(format!("TCP connect failed to {connect_host}:{port}: {e}"))
     })?;

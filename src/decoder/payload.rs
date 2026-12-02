@@ -1,8 +1,8 @@
-use crate::decoder::cbor::decode_cbor;
+use crate::decoder::cbor::{decode_cbor, decode_cbor_with_mode};
 use crate::decoder::decompress::decompress_payload;
 use crate::decoder::msgpack::decode_msgpack;
 use crate::decoder::protobuf::{
-    decode_grpc_framed, decode_otlp_protobuf, decode_protobuf_wire,
+    decode_grpc_framed, decode_otlp_protobuf_for_path, decode_protobuf_wire,
 };
 use crate::types::{DecodedPayload, PayloadEncoding, PayloadFormat};
 use base64::Engine as _;
@@ -219,9 +219,26 @@ fn try_enrich_graphql_json(mut parsed: Value) -> Option<Value> {
     Some(parsed)
 }
 
+fn exact_media_type(content_type_raw: &str) -> String {
+    content_type_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 pub fn decode_request_body(
     raw_body: &[u8],
     headers: &BTreeMap<String, String>,
+) -> DecodedPayload {
+    decode_request_body_for_path(raw_body, headers, None)
+}
+
+pub fn decode_request_body_for_path(
+    raw_body: &[u8],
+    headers: &BTreeMap<String, String>,
+    path: Option<&str>,
 ) -> DecodedPayload {
     if raw_body.is_empty() {
         return DecodedPayload {
@@ -240,14 +257,17 @@ pub fn decode_request_body(
         .get("content-type")
         .map(|s| s.as_str())
         .unwrap_or("");
-    let content_type = content_type_raw.to_ascii_lowercase();
+    let media_type = exact_media_type(content_type_raw);
 
     let decomp = decompress_payload(raw_body, content_encoding);
     let buffer = decomp.bytes;
     let encodings = decomp.encodings;
     let mut warnings = decomp.warnings;
 
-    if content_type.contains("msgpack") {
+    if matches!(
+        media_type.as_str(),
+        "application/msgpack" | "application/x-msgpack" | "application/vnd.msgpack"
+    ) {
         if let Some(mp) = decode_msgpack(&buffer) {
             return DecodedPayload {
                 encodings,
@@ -258,10 +278,21 @@ pub fn decode_request_body(
                 decode_warnings: warnings,
             };
         }
+        warnings.push(format!("Declared {media_type} payload failed MessagePack decoding."));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
     }
 
-    if content_type.contains("cbor") || content_type.contains("cose") {
-        if let Some(cb) = decode_cbor(&buffer) {
+    if matches!(media_type.as_str(), "application/cbor" | "application/cose")
+        || media_type.ends_with("+cbor")
+    {
+        if let Some(cb) = decode_cbor_with_mode(&buffer, true) {
             return DecodedPayload {
                 encodings,
                 format: PayloadFormat::Cbor,
@@ -271,10 +302,19 @@ pub fn decode_request_body(
                 decode_warnings: warnings,
             };
         }
+        warnings.push(format!("Declared {media_type} payload failed CBOR decoding."));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
     }
 
-    if content_type.contains("grpc") {
-        if let Some((val, is_otlp)) = decode_grpc_framed(&buffer, grpc_encoding) {
+    if media_type == "application/grpc" || media_type.starts_with("application/grpc+") {
+        if let Some((val, is_otlp)) = decode_grpc_framed(&buffer, grpc_encoding, path) {
             return DecodedPayload {
                 encodings,
                 format: if is_otlp {
@@ -288,13 +328,27 @@ pub fn decode_request_body(
                 decode_warnings: warnings,
             };
         }
+        warnings.push(format!(
+            "Declared {media_type} payload failed gRPC frame or protobuf decoding."
+        ));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
     }
 
-    if content_type.contains("protobuf")
-        || content_type.contains("x-proto")
-        || content_type.contains("grpc")
-    {
-        if let Some(otlp) = decode_otlp_protobuf(&buffer) {
+    if matches!(
+        media_type.as_str(),
+        "application/x-protobuf"
+            | "application/protobuf"
+            | "application/vnd.google.protobuf"
+            | "application/x-proto"
+    ) {
+        if let Some(otlp) = decode_otlp_protobuf_for_path(&buffer, path) {
             return DecodedPayload {
                 encodings,
                 format: PayloadFormat::OtlpProtobuf,
@@ -314,20 +368,31 @@ pub fn decode_request_body(
                 decode_warnings: warnings,
             };
         }
+        warnings.push(format!("Declared {media_type} payload failed Protobuf decoding."));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
     }
 
-    if is_mostly_text(&buffer)
-        && (content_type.starts_with("text/")
-            || content_type.contains("json")
-            || content_type.contains("graphql")
-            || content_type.contains("form")
-            || content_type.contains("multipart")
-            || std::str::from_utf8(&buffer).is_ok())
-    {
+    let is_declared_json = media_type == "application/json" || media_type.ends_with("+json");
+    let is_declared_text = media_type.starts_with("text/")
+        || is_declared_json
+        || media_type == "application/graphql"
+        || media_type == "application/x-www-form-urlencoded"
+        || media_type == "multipart/form-data"
+        || media_type == "application/x-sentry-envelope"
+        || media_type == "application/x-ndjson";
+
+    if is_mostly_text(&buffer) && (is_declared_text || std::str::from_utf8(&buffer).is_ok()) {
         let full_text = String::from_utf8_lossy(&buffer);
         let text = full_text.trim();
 
-        if content_type.contains("application/graphql") {
+        if media_type == "application/graphql" {
             let mut m = Map::new();
             if let Some((op_type, op_name)) = parse_graphql_document(text) {
                 m.insert("graphqlOperationType".to_string(), Value::String(op_type));
@@ -349,7 +414,7 @@ pub fn decode_request_body(
             };
         }
 
-        if content_type.contains("multipart/form-data") {
+        if media_type == "multipart/form-data" {
             if let Some(mp) = parse_multipart(&full_text, content_type_raw) {
                 return DecodedPayload {
                     encodings,
@@ -362,7 +427,7 @@ pub fn decode_request_body(
             }
         }
 
-        if content_type.contains("json") || text.starts_with('{') || text.starts_with('[') {
+        if is_declared_json || text.starts_with('{') || text.starts_with('[') {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
                 if let Some(gql) = try_enrich_graphql_json(parsed.clone()) {
                     return DecodedPayload {
@@ -386,7 +451,7 @@ pub fn decode_request_body(
         }
 
         if let Some(lines) = try_parse_json_lines(text) {
-            let is_sentry = is_sentry_envelope(&content_type, &lines);
+            let is_sentry = is_sentry_envelope(&media_type, &lines);
             let format = if is_sentry {
                 PayloadFormat::SentryEnvelope
             } else {
@@ -410,7 +475,7 @@ pub fn decode_request_body(
             };
         }
 
-        if content_type.contains("application/x-www-form-urlencoded")
+        if media_type == "application/x-www-form-urlencoded"
             || (!text.contains('\n') && text.contains('=') && !text.contains(' '))
         {
             if let Some(form) = decode_query_string(text) {
@@ -463,7 +528,7 @@ pub fn decode_request_body(
         };
     }
 
-    if let Some(otlp) = decode_otlp_protobuf(&buffer) {
+    if let Some(otlp) = decode_otlp_protobuf_for_path(&buffer, path) {
         return DecodedPayload {
             encodings,
             format: PayloadFormat::OtlpProtobuf,

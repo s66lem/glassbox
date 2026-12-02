@@ -2,6 +2,7 @@ use serde_json::{Map, Number, Value};
 
 const MAX_DEPTH: usize = 16;
 const MAX_ITEMS: usize = 10_000;
+const MAX_STRING_BYTES: usize = 1024 * 1024;
 
 struct CborCursor<'a> {
     buf: &'a [u8],
@@ -16,6 +17,14 @@ impl<'a> CborCursor<'a> {
             pos: 0,
             items: 0,
         }
+    }
+
+    fn bump_item(&mut self) -> Option<()> {
+        if self.items >= MAX_ITEMS {
+            return None;
+        }
+        self.items += 1;
+        Some(())
     }
 
     fn read_u8(&mut self) -> Option<u8> {
@@ -46,10 +55,10 @@ impl<'a> CborCursor<'a> {
     }
 
     fn decode_value(&mut self, depth: usize) -> Option<Value> {
-        if depth > MAX_DEPTH || self.items >= MAX_ITEMS {
+        if depth > MAX_DEPTH {
             return None;
         }
-        self.items += 1;
+        self.bump_item()?;
 
         let initial = self.read_u8()?;
         let major = initial >> 5;
@@ -80,12 +89,13 @@ impl<'a> CborCursor<'a> {
                             self.pos += 1;
                             break;
                         }
+                        self.bump_item()?;
                         if (peek >> 5) != 2 || (peek & 0x1f) == 31 {
                             return None;
                         }
                         self.pos += 1;
                         let len = usize::try_from(self.read_arg(peek & 0x1f)?).ok()?;
-                        if acc.len().saturating_add(len) > 1024 * 1024 {
+                        if acc.len().saturating_add(len) > MAX_STRING_BYTES {
                             return None;
                         }
                         acc.extend_from_slice(self.read_slice(len)?);
@@ -93,6 +103,9 @@ impl<'a> CborCursor<'a> {
                     acc
                 } else {
                     let len = usize::try_from(self.read_arg(info)?).ok()?;
+                    if len > MAX_STRING_BYTES {
+                        return None;
+                    }
                     self.read_slice(len)?.to_vec()
                 };
                 if let Ok(s) = std::str::from_utf8(&bytes) {
@@ -115,12 +128,13 @@ impl<'a> CborCursor<'a> {
                             self.pos += 1;
                             break;
                         }
+                        self.bump_item()?;
                         if (peek >> 5) != 3 || (peek & 0x1f) == 31 {
                             return None;
                         }
                         self.pos += 1;
                         let len = usize::try_from(self.read_arg(peek & 0x1f)?).ok()?;
-                        if acc.len().saturating_add(len) > 1024 * 1024 {
+                        if acc.len().saturating_add(len) > MAX_STRING_BYTES {
                             return None;
                         }
                         let chunk = std::str::from_utf8(self.read_slice(len)?).ok()?;
@@ -129,6 +143,9 @@ impl<'a> CborCursor<'a> {
                     Some(Value::String(acc))
                 } else {
                     let len = usize::try_from(self.read_arg(info)?).ok()?;
+                    if len > MAX_STRING_BYTES {
+                        return None;
+                    }
                     let s = std::str::from_utf8(self.read_slice(len)?).ok()?;
                     Some(Value::String(s.to_string()))
                 }
@@ -157,7 +174,7 @@ impl<'a> CborCursor<'a> {
                 }
                 Some(Value::Array(arr))
             }
-            // 5: map
+            // 5: map (preserve key collisions as arrays instead of silently overwriting)
             5 => {
                 let mut map = Map::new();
                 if info == 31 {
@@ -169,7 +186,7 @@ impl<'a> CborCursor<'a> {
                         }
                         let k = cbor_key_to_string(self.decode_value(depth + 1)?);
                         let v = self.decode_value(depth + 1)?;
-                        map.insert(k, v);
+                        insert_preserving_collision(&mut map, k, v);
                     }
                 } else {
                     let len = usize::try_from(self.read_arg(info)?).ok()?;
@@ -179,7 +196,7 @@ impl<'a> CborCursor<'a> {
                     for _ in 0..len {
                         let k = cbor_key_to_string(self.decode_value(depth + 1)?);
                         let v = self.decode_value(depth + 1)?;
-                        map.insert(k, v);
+                        insert_preserving_collision(&mut map, k, v);
                     }
                 }
                 Some(Value::Object(map))
@@ -219,6 +236,21 @@ impl<'a> CborCursor<'a> {
     }
 }
 
+fn insert_preserving_collision(map: &mut Map<String, Value>, key: String, val: Value) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, val);
+        }
+        Some(Value::Array(arr)) => {
+            arr.push(val);
+        }
+        Some(existing) => {
+            let prev = existing.take();
+            *existing = Value::Array(vec![prev, val]);
+        }
+    }
+}
+
 fn cbor_key_to_string(val: Value) -> String {
     match val {
         Value::String(s) => s,
@@ -251,9 +283,9 @@ fn f16_to_f64(bits: u16) -> f64 {
     }
 }
 
-/// Decodes an RFC 8949 CBOR payload into JSON. Requires exact full-buffer consumption
-/// and a structured root (Object or Array) to prevent false-positive heuristic matches.
-pub fn decode_cbor(buf: &[u8]) -> Option<Value> {
+/// Decodes an RFC 8949 CBOR payload into JSON with strict depth, item, and string bounds.
+/// When `allow_scalar` is false (heuristic sniffing), requires an Object or Array root.
+pub fn decode_cbor_with_mode(buf: &[u8], allow_scalar: bool) -> Option<Value> {
     if buf.is_empty() {
         return None;
     }
@@ -262,8 +294,13 @@ pub fn decode_cbor(buf: &[u8]) -> Option<Value> {
     if cur.pos != buf.len() {
         return None;
     }
-    match val {
-        Value::Object(_) | Value::Array(_) => Some(val),
-        _ => None,
+    if allow_scalar || matches!(val, Value::Object(_) | Value::Array(_)) {
+        Some(val)
+    } else {
+        None
     }
+}
+
+pub fn decode_cbor(buf: &[u8]) -> Option<Value> {
+    decode_cbor_with_mode(buf, false)
 }

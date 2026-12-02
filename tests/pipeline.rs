@@ -373,6 +373,7 @@ fn failed_run_with_zero_requests_is_inconclusive_never_clean() {
         duration_ms: 100,
         exit_code: Some(1),
         timed_out: false,
+        user_stopped: false,
     }];
     let mut mf2 = sample_manifest("2.0.0");
     mf2.scenarios = vec![ScenarioRunSummary {
@@ -382,6 +383,7 @@ fn failed_run_with_zero_requests_is_inconclusive_never_clean() {
         duration_ms: 100,
         exit_code: Some(0),
         timed_out: false,
+        user_stopped: false,
     }];
 
     let r1 = build_telemetry_report(&mf1, &[]);
@@ -1069,6 +1071,7 @@ fn degraded_zero_request_run_is_not_graded_safe_quiet() {
             duration_ms: 50,
             exit_code: Some(0),
             timed_out: false,
+            user_stopped: false,
         },
         ScenarioRunSummary {
             name: "build".into(),
@@ -1077,6 +1080,7 @@ fn degraded_zero_request_run_is_not_graded_safe_quiet() {
             duration_ms: 100,
             exit_code: Some(1),
             timed_out: false,
+            user_stopped: false,
         },
     ];
     let rep = build_telemetry_report(&mf, &[]);
@@ -1921,6 +1925,7 @@ fn enforce_min_score_gates_low_and_withheld_scores() {
         duration_ms: 50,
         exit_code: Some(1),
         timed_out: false,
+        user_stopped: false,
     });
     let rep_fail = build_telemetry_report(&mf_fail, &[]);
     assert_eq!(rep_fail.normal_summary.privacy_score, None);

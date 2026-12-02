@@ -1,7 +1,7 @@
 use crate::classifier::domains::classify_domain;
 use crate::classifier::fields::classify_field_with_signals;
 use crate::decoder::normalizer::{extract_fields_from_value, extract_informative_headers};
-use crate::decoder::payload::{decode_query_string, decode_request_body};
+use crate::decoder::payload::{decode_query_string, decode_request_body_for_path};
 use crate::types::{
     CaptureManifest, CaptureOutcome, CaptureRecord, DisclosureItem, DomainCategory, DomainSummary,
     EndpointSummary, FieldRiskCategory, NormalBucket, NormalSummary, NormalizedField,
@@ -62,6 +62,9 @@ fn evaluate_run_health(scenarios: &[ScenarioRunSummary]) -> (RunHealth, Vec<Stri
     let mut notes = Vec::new();
     let mut failed_count = 0usize;
     for sc in scenarios {
+        if sc.user_stopped {
+            continue;
+        }
         if sc.timed_out {
             failed_count += 1;
             notes.push(format!("Scenario \"{}\" timed out before finishing.", sc.name));
@@ -547,11 +550,11 @@ fn build_normal_summary(
         let sample = bypassed_proxy_endpoints
             .iter()
             .take(5)
-            .map(|ep| format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port))
+            .map(|ep| ep.display_endpoint())
             .collect::<Vec<_>>()
             .join(", ");
         buckets.push(NormalBucket {
-            title: "Bypassed Proxy".into(),
+            title: "Uninspected Connections".into(),
             level: "concerning".into(),
             status: format!("{n} direct {}", plural(n, "connection", "connections")),
             details: format!(
@@ -752,12 +755,12 @@ fn build_normal_summary(
     if !bypassed_proxy_endpoints.is_empty() && (grade_level == "safe" || grade_label == "Quiet (Partial result)") {
         let n = bypassed_proxy_endpoints.len();
         grade_level = "concerning".into();
-        grade_label = "Bypassed Proxy".into();
+        grade_label = "Uninspected Connections".into();
         bottom_line = format!(
             "{app_name} made {n} direct outbound {} ignoring Glassbox's proxy settings, so that traffic could not be inspected.",
             plural(n, "connection", "connections")
         );
-        what_you_can_do = "Re-run with --sandbox docker (or firewall rules) to isolate and inspect apps that ignore HTTP_PROXY/HTTPS_PROXY.".into();
+        what_you_can_do = "Use OS firewall or network egress rules to block direct outbound traffic from apps that ignore HTTP_PROXY/HTTPS_PROXY.".into();
     }
 
     // Never grade an app "safe" when one or more servers blocked traffic inspection.
@@ -790,7 +793,7 @@ fn build_normal_summary(
         && grade_label != "Partly Hidden"
         && grade_label != "Incomplete Capture"
         && grade_label != "Blocked Inspection"
-        && grade_label != "Bypassed Proxy"
+        && grade_label != "Uninspected Connections"
         && !grade_label.ends_with(partial_suffix)
     {
         grade_label.push_str(partial_suffix);
@@ -885,7 +888,8 @@ pub fn build_telemetry_report(
                 .unwrap_or_default()
         };
 
-        let decoded_body = decode_request_body(&raw_body, &rec.request_headers);
+        let decoded_body =
+            decode_request_body_for_path(&raw_body, &rec.request_headers, Some(&rec.path));
         let decoded_query = decode_query_string(&rec.query);
 
         let ep = endpoint_map
@@ -1153,7 +1157,7 @@ pub fn build_telemetry_report(
         let sample = bypassed_proxy_endpoints
             .iter()
             .take(5)
-            .map(|ep| format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port))
+            .map(|ep| ep.display_endpoint())
             .collect::<Vec<_>>()
             .join(", ");
         health_notes.push(format!(
@@ -1161,6 +1165,10 @@ pub fn build_telemetry_report(
             bypassed_proxy_endpoints.len(),
             plural(bypassed_proxy_endpoints.len(), "connection", "connections")
         ));
+    } else if manifest.clean_room.os_container {
+        health_notes.push(
+            "Container sandbox mode: host PID-tree proxy-bypass detection is unavailable; enforce container egress rules to block direct connections.".to_string(),
+        );
     }
     let inspected_domains: Vec<DomainSummary> = domains
         .iter()

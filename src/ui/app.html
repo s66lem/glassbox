@@ -34,6 +34,7 @@
     .text-warn { color: #fde047; }
     .callout-danger { border-color: rgba(239, 68, 68, 0.35); }
     .callout-warn { border-color: rgba(234, 179, 8, 0.32); }
+    .callout-safe { border-color: rgba(34, 197, 94, 0.34); }
     .sb-shortcut-btn {
       appearance: none; border: 0; background: transparent; color: var(--text-muted);
       font-family: var(--font-sans); font-size: 11px; cursor: pointer; padding: 2px 4px; border-radius: 4px;
@@ -782,6 +783,7 @@
       diffs: [],
       profiles: [],
       jobs: [],
+      captureKeys: new Set(),
       nativePicker: false,
       activeJobId: null,
       prefillCmd: "",
@@ -814,6 +816,32 @@
       };
       return m[c] || "External server";
     }
+    function optOutStatusLabel(opt) {
+      if (!opt) return "";
+      if (opt.statusLabel) return opt.statusLabel;
+      const map = {
+        respected: "Opt-out respected",
+        partially_respected: "Opt-out partially respected",
+        ignored: "Opt-out ignored",
+        not_applicable: "Already offline",
+        inconclusive: "Opt-out inconclusive",
+      };
+      return map[opt.status] || String(opt.status || "").replace(/_/g, " ");
+    }
+    function optOutCalloutClass(opt) {
+      if (!opt) return "callout";
+      if (opt.status === "respected") return "callout callout-safe";
+      if (opt.status === "ignored" || opt.status === "partially_respected" || opt.status === "inconclusive") {
+        return "callout callout-warn";
+      }
+      return "callout";
+    }
+    function formatBypassEndpoint(ep) {
+      const addr = String(ep.remoteAddr || "");
+      const host = addr.includes(":") && !addr.startsWith("[") ? `[${addr}]` : addr;
+      return `${ep.protocol}:${host}:${ep.remotePort}`;
+    }
+
     function levelDot(l) {
       if (l === "safe") return "dot-safe";
       if (l === "watch") return "dot-watch";
@@ -1082,6 +1110,7 @@
         state.diffs = data.diffs || [];
         state.profiles = data.profiles || [];
         state.jobs = data.jobs || [];
+        state.captureKeys = new Set(data.captureKeys || []);
         state.nativePicker = Boolean(data.nativePicker);
         renderJobs();
         render();
@@ -1160,7 +1189,11 @@
             <span style="font-weight:600;">${esc(j.label)}</span>
             <div style="display:flex;align-items:center;gap:10px;">
               ${j.status === "running" ? `<span class="mono" style="color:var(--text-muted);">${elapsed} · ${j.requestCount || 0} caught</span>` : ""}
-              ${j.status === "running" && j.interactive ? `<button type="button" class="btn-primary" data-stop-job="${esc(j.id)}">Stop &amp; Analyze</button>` : ""}
+              ${j.status === "running" && j.stopping
+                ? `<button type="button" class="btn-secondary" disabled>Stopping...</button>`
+                : (j.status === "running" && j.interactive
+                  ? `<button type="button" class="btn-primary" data-stop-job="${esc(j.id)}">Stop &amp; Analyze</button>`
+                  : "")}
               <span class="tag ${tagCls}">${esc(j.status)}</span>
             </div>
           </div>
@@ -1238,14 +1271,14 @@
       if ((r.bypassedProxyEndpoints || []).length) {
         lines.push(
           `## Direct Connections Bypassing Proxy`,
-          ...r.bypassedProxyEndpoints.map((ep) => `- ${md(ep.protocol)}:${md(ep.remoteAddr)}:${ep.remotePort}${ep.processName ? ` (${md(ep.processName)})` : ""}`),
+          ...r.bypassedProxyEndpoints.map((ep) => `- ${md(formatBypassEndpoint(ep))}${ep.processName ? ` (${md(ep.processName)})` : ""}`),
           ``
         );
       }
       if (r.optOutVerification) {
         lines.push(
           `## Telemetry Opt-Out Verification`,
-          `- Status: ${md(r.optOutVerification.status)}`,
+          `- Status: ${md(optOutStatusLabel(r.optOutVerification))}`,
           `- Summary: ${md(r.optOutVerification.summary)}`,
           ``
         );
@@ -1288,7 +1321,8 @@
         link.click();
         link.remove();
         setTimeout(() => URL.revokeObjectURL(href), 1000);
-        showToast("Exported redacted HAR 1.2");
+        const comment = String(har?.log?.comment || "");
+        showToast(comment.includes("Truncated") ? "Exported redacted HAR 1.2 (truncated at 32 MiB UI limit)" : "Exported redacted HAR 1.2");
       } catch (err) {
         showError("HAR export unavailable: " + err.message);
       }
@@ -1699,15 +1733,23 @@
         <div class="callout-body">Rejected Glassbox inspection certificate for: ${r.tlsBlockedHosts.map((h) => `<code>${esc(h)}</code>`).join(", ")}</div>
       </div>` : "";
 
-      const bypassBanner = (r.bypassedProxyEndpoints || []).length ? `<div class="callout callout-warn">
-        <div class="callout-title" style="font-size:13px;">Direct Connections Bypassed Proxy (${r.bypassedProxyEndpoints.length})</div>
-        <div class="callout-body">Target ignored proxy environment variables and connected directly to: ${r.bypassedProxyEndpoints.map((ep) => `<code>${esc(ep.protocol)}:${esc(ep.remoteAddr)}:${ep.remotePort}</code>`).join(", ")}</div>
+      const bypassList = r.bypassedProxyEndpoints || [];
+      const bypassProcs = Array.from(new Set(bypassList.map((ep) => ep.processName).filter(Boolean)));
+      const bypassBannerPlain = bypassList.length ? `<div class="callout callout-warn">
+        <div class="callout-title" style="font-size:13px;">${bypassList.length} hidden ${bypassList.length === 1 ? "connection" : "connections"} that Glassbox could not inspect</div>
+        <div class="callout-body">${bypassProcs.length ? `Process: ${bypassProcs.map(esc).join(", ")}. ` : ""}This app ignored proxy settings and connected directly, so those payloads could not be inspected.</div>
       </div>` : "";
 
-      const optOutBanner = r.optOutVerification ? `<div class="callout">
-        <div class="callout-title" style="font-size:13px;">Telemetry Opt-Out Verification: ${esc(String(r.optOutVerification.status || "").replace(/_/g, " "))}</div>
+      const bypassBannerTech = bypassList.length ? `<div class="callout callout-warn">
+        <div class="callout-title" style="font-size:13px;">Direct Connections Bypassed Proxy (${bypassList.length})</div>
+        <div class="callout-body">Target ignored proxy environment variables and connected directly to: ${bypassList.map((ep) => `<code>${esc(formatBypassEndpoint(ep))}</code>${ep.processName ? ` (${esc(ep.processName)})` : ""}`).join(", ")}</div>
+      </div>` : "";
+
+      const optOutBanner = r.optOutVerification ? `<div class="${optOutCalloutClass(r.optOutVerification)}">
+        <div class="callout-title" style="font-size:13px;">Telemetry Opt-Out: ${esc(optOutStatusLabel(r.optOutVerification))}</div>
         <div class="callout-body">${esc(r.optOutVerification.summary || "")}</div>
       </div>` : "";
+      const hasCapture = state.captureKeys.has(`${r.appSlug}\0${r.version}`);
 
       const scenarioRows = (r.scenarios || []).map((sc) => `
         <tr>
@@ -1768,7 +1810,7 @@
             <button type="button" class="btn-secondary view-tech" id="btn-inspect-all">Raw Packets</button>
             <button type="button" class="btn-secondary" id="btn-copy-md">Copy Markdown</button>
             <button type="button" class="btn-secondary" id="btn-export-json">Export JSON</button>
-            <button type="button" class="btn-secondary" id="btn-export-har">Export HAR</button>
+            <button type="button" class="btn-secondary" id="btn-export-har" ${hasCapture ? "" : 'disabled title="Raw capture unavailable for this snapshot"'}>Export HAR</button>
             <button type="button" class="btn-secondary" id="btn-delete">Delete</button>
             <div class="actions" id="delete-confirmation" role="group" aria-label="Delete this snapshot?" hidden>
               <span class="sub">Delete?</span>
@@ -1780,7 +1822,7 @@
 
         <div class="view-normal">
           ${tlsBannerPlain}
-          ${bypassBanner}
+          ${bypassBannerPlain}
           ${optOutBanner}
           <div class="callout">
             <div class="callout-title">${esc(ns.caughtLine || "")}</div>
@@ -1806,7 +1848,7 @@
 
         <div class="view-tech">
           ${tlsBanner}
-          ${bypassBanner}
+          ${bypassBannerTech}
           ${optOutBanner}
           <div class="metric-strip">
             <div class="metric-cell"><div class="metric-label">Requests</div><div class="metric-val">${r.summary.totalRequests}</div></div>
@@ -1986,12 +2028,12 @@
                 </label>
                 <label class="field" style="justify-content:flex-end;">
                   <span style="display:flex;align-items:center;gap:8px;color:var(--text);padding:6px 0;">
-                    <input id="f-interactive" type="checkbox"> Interactive recording <span class="view-tech" style="color:var(--text-muted);">(manual Stop &amp; Analyze)</span>
+                    <input id="f-interactive" type="checkbox"> Interactive recording <span style="color:var(--text-muted);font-size:12px;">(use the app, then click Stop &amp; Analyze)</span>
                   </span>
                 </label>
                 <label class="field" style="justify-content:flex-end;">
                   <span style="display:flex;align-items:center;gap:8px;color:var(--text);padding:6px 0;">
-                    <input id="f-verify-opt-out" type="checkbox"> Verify telemetry opt-out <span class="view-tech" style="color:var(--text-muted);">(re-run with DO_NOT_TRACK=1 etc.)</span>
+                    <input id="f-verify-opt-out" type="checkbox"> Verify telemetry opt-out <span style="color:var(--text-muted);font-size:12px;">(runs twice: baseline vs DO_NOT_TRACK=1)</span>
                   </span>
                 </label>
               </div>
@@ -2219,6 +2261,20 @@
 
       const auditForm = document.getElementById("audit-form");
       if (auditForm) {
+        const elInt = document.getElementById("f-interactive");
+        const elOpt = document.getElementById("f-verify-opt-out");
+        const elHold = document.getElementById("f-hold");
+        const syncAuditToggles = () => {
+          const isInt = Boolean(elInt?.checked);
+          const isOpt = Boolean(elOpt?.checked);
+          if (elHold) elHold.disabled = isInt;
+          if (elOpt) elOpt.disabled = isInt;
+          if (elInt) elInt.disabled = isOpt;
+        };
+        if (elInt) elInt.onchange = syncAuditToggles;
+        if (elOpt) elOpt.onchange = syncAuditToggles;
+        syncAuditToggles();
+
         auditForm.onsubmit = async (e) => {
           e.preventDefault();
           const submitBtn = document.getElementById("audit-submit");

@@ -51,11 +51,38 @@ struct LaunchContext<'a> {
     extra_env: &'a BTreeMap<String, String>,
     sandbox_mode: SandboxMode,
     sandbox_image: &'a str,
+    proxy_secret: Option<&'a str>,
+}
+
+fn is_reserved_proxy_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "NPM_CONFIG_PROXY"
+            | "NPM_CONFIG_HTTPS_PROXY"
+            | "NPM_CONFIG_CAFILE"
+            | "NODE_USE_ENV_PROXY"
+            | "NODE_EXTRA_CA_CERTS"
+            | "SSL_CERT_FILE"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+    )
+}
+
+fn validate_mount_source(path: &Path) -> Result<String> {
+    let s = path.to_string_lossy().to_string();
+    if s.is_empty() || s.contains(',') || s.chars().any(char::is_control) {
+        bail!("Container bind-mount source path contains disallowed characters: {s}");
+    }
+    Ok(s)
 }
 
 /// Validates and builds hardened `docker run` / `podman run` arguments for optional OS container
-/// sandboxing. Keeps the container read-only with dropped Linux capabilities, no privilege
-/// escalation, bounded PIDs/memory, and read-only CA certificate injection.
+/// sandboxing. Keeps the container non-root, read-only with dropped Linux capabilities, no
+/// privilege escalation, bounded PIDs/memory, authenticated proxy ingress, and read-only CA mount.
 #[allow(clippy::too_many_arguments)]
 pub fn build_container_run_args(
     mode: SandboxMode,
@@ -63,6 +90,8 @@ pub fn build_container_run_args(
     ca_cert_path: &Path,
     work_dir: &Path,
     proxy_port: u16,
+    container_name: &str,
+    proxy_secret: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     command: &str,
     args: &[String],
@@ -77,17 +106,35 @@ pub fn build_container_run_args(
     {
         bail!("Invalid container sandbox image name: {image}");
     }
+    if container_name.is_empty()
+        || !container_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!("Invalid container name: {container_name}");
+    }
     if command.trim().is_empty() || command.contains('\0') {
         bail!("Invalid container command");
     }
 
-    let container_proxy = format!("http://host.docker.internal:{proxy_port}");
-    let ca_mount = format!("{}:/etc/glassbox/ca.pem:ro", ca_cert_path.display());
-    let work_mount = format!("{}:/work:rw", work_dir.display());
+    let container_proxy = match proxy_secret {
+        Some(secret) if !secret.is_empty() => {
+            format!("http://glassbox:{secret}@host.docker.internal:{proxy_port}")
+        }
+        _ => format!("http://host.docker.internal:{proxy_port}"),
+    };
+    let ca_src = validate_mount_source(ca_cert_path)?;
+    let work_src = validate_mount_source(work_dir)?;
+    let ca_mount = format!("type=bind,src={ca_src},dst=/etc/glassbox/ca.pem,readonly");
+    let work_mount = format!("type=bind,src={work_src},dst=/work");
 
     let mut out = vec![
         "run".to_string(),
         "--rm".to_string(),
+        "--name".to_string(),
+        container_name.to_string(),
+        "--user".to_string(),
+        "65532:65532".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges:true".to_string(),
         "--pids-limit=256".to_string(),
@@ -96,46 +143,47 @@ pub fn build_container_run_args(
         "--tmpfs=/tmp:rw,noexec,nosuid,size=128m".to_string(),
         "--tmpfs=/home/sandbox:rw,nosuid,size=128m".to_string(),
         "--add-host=host.docker.internal:host-gateway".to_string(),
-        "-v".to_string(),
+        "--mount".to_string(),
         ca_mount,
-        "-v".to_string(),
+        "--mount".to_string(),
         work_mount,
         "-w".to_string(),
         "/work".to_string(),
         "-e".to_string(),
         "HOME=/home/sandbox".to_string(),
-        "-e".to_string(),
-        format!("HTTP_PROXY={container_proxy}"),
-        "-e".to_string(),
-        format!("HTTPS_PROXY={container_proxy}"),
-        "-e".to_string(),
-        format!("ALL_PROXY={container_proxy}"),
-        "-e".to_string(),
-        format!("http_proxy={container_proxy}"),
-        "-e".to_string(),
-        format!("https_proxy={container_proxy}"),
-        "-e".to_string(),
-        "NO_PROXY=".to_string(),
-        "-e".to_string(),
-        "no_proxy=".to_string(),
-        "-e".to_string(),
-        "NODE_USE_ENV_PROXY=1".to_string(),
-        "-e".to_string(),
-        "SSL_CERT_FILE=/etc/glassbox/ca.pem".to_string(),
-        "-e".to_string(),
-        "NODE_EXTRA_CA_CERTS=/etc/glassbox/ca.pem".to_string(),
-        "-e".to_string(),
-        "REQUESTS_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
-        "-e".to_string(),
-        "CURL_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
     ];
 
     for (k, v) in extra_env {
-        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+        if k.is_empty()
+            || k.contains('=')
+            || k.contains('\0')
+            || v.contains('\0')
+            || is_reserved_proxy_env_key(k)
+        {
             continue;
         }
         out.push("-e".to_string());
         out.push(format!("{k}={v}"));
+    }
+
+    // Always place Glassbox proxy/CA overrides last so extra_env cannot bypass inspection.
+    for kv in [
+        format!("HTTP_PROXY={container_proxy}"),
+        format!("HTTPS_PROXY={container_proxy}"),
+        format!("ALL_PROXY={container_proxy}"),
+        format!("http_proxy={container_proxy}"),
+        format!("https_proxy={container_proxy}"),
+        format!("all_proxy={container_proxy}"),
+        "NO_PROXY=".to_string(),
+        "no_proxy=".to_string(),
+        "NODE_USE_ENV_PROXY=1".to_string(),
+        "SSL_CERT_FILE=/etc/glassbox/ca.pem".to_string(),
+        "NODE_EXTRA_CA_CERTS=/etc/glassbox/ca.pem".to_string(),
+        "REQUESTS_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
+        "CURL_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
+    ] {
+        out.push("-e".to_string());
+        out.push(kv);
     }
 
     out.push(trimmed_img.to_string());
@@ -455,6 +503,9 @@ fn build_clean_room_env(
     }
 
     for (k, v) in extra_env {
+        if is_reserved_proxy_env_key(k) {
+            continue;
+        }
         insert_env_dedup(&mut env, &mut seen, k, v.clone());
     }
     env
@@ -992,15 +1043,30 @@ pub async fn run_clean_room_capture_with_options(
     let records_path = final_dir.join(&records_file);
 
     // Start high-speed Rust MITM proxy spooling directly to the immutable generation file.
-    let bind_addr = if sandbox_mode == SandboxMode::Env {
-        None
-    } else {
-        Some(SocketAddr::from(([0, 0, 0, 0], 0)))
-    };
+    // Container mode binds non-loopback with per-run Proxy-Authorization and private-IP SSRF blocking.
+    let (bind_addr, proxy_secret, required_proxy_auth, block_private_upstreams) =
+        if sandbox_mode == SandboxMode::Env {
+            (None, None, None, false)
+        } else {
+            use base64::Engine as _;
+            let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let auth = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("glassbox:{secret}"))
+            );
+            (
+                Some(SocketAddr::from(([0, 0, 0, 0], 0))),
+                Some(secret),
+                Some(auth),
+                true,
+            )
+        };
     let proxy = GlassboxMitmProxy::start(MitmProxyOptions {
         on_record: options.on_record,
         spool_path: Some(records_path.clone()),
         bind_addr,
+        required_proxy_auth,
+        block_private_upstreams,
         ..Default::default()
     })
     .await?;
@@ -1037,6 +1103,7 @@ pub async fn run_clean_room_capture_with_options(
         extra_env: &version_spec.env,
         sandbox_mode,
         sandbox_image: &sandbox_image,
+        proxy_secret: proxy_secret.as_deref(),
     };
 
     let mut scenario_results = Vec::with_capacity(profile.scenarios.len());
@@ -1070,6 +1137,11 @@ pub async fn run_clean_room_capture_with_options(
                 return Err(e);
             }
         }
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let _ = proxy.stop().await;
+            let _ = fs::remove_file(&records_path).await;
+            bail!("Capture cancelled");
+        }
         if stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
@@ -1083,6 +1155,12 @@ pub async fn run_clean_room_capture_with_options(
             return Err(e);
         }
     };
+
+    // Re-check cancellation right before publication so a cancel during drain never commits.
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        let _ = fs::remove_file(&records_path).await;
+        bail!("Capture cancelled");
+    }
 
     // 3. Publish atomically by swapping manifest.json to point at the immutable generation file.
     // Prior manifests and record generations remain intact until the atomic rename commits.
@@ -1141,9 +1219,29 @@ async fn wait_flag_true(rx: Option<&mut watch::Receiver<bool>>) {
             if *r.borrow() {
                 return;
             }
-            let _ = r.wait_for(|v| *v).await;
+            // Only wake when the flag transitions to `true`; if the sender is dropped while
+            // still `false`, pend forever instead of falsely signalling Stop/Cancel.
+            if r.wait_for(|v| *v).await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
         None => std::future::pending::<()>().await,
+    }
+}
+
+async fn force_remove_container(mode: SandboxMode, container_name: &str) {
+    if mode == SandboxMode::Env {
+        return;
+    }
+    let mut rm = Command::new(mode.as_str());
+    rm.args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = rm.spawn() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }
 
@@ -1188,6 +1286,8 @@ async fn run_scenario(
     let started_at = Utc::now().to_rfc3339();
     let start_instant = Instant::now();
     let timeout = Duration::from_millis(scenario.timeout_ms.unwrap_or(30_000));
+    let container_name = (ctx.sandbox_mode != SandboxMode::Env)
+        .then(|| format!("glassbox-{}", &Uuid::new_v4().simple().to_string()[..16]));
 
     let mut cmd = if ctx.sandbox_mode == SandboxMode::Env {
         let mut c = spawn_command_cross_platform(cmd_str, &args)?;
@@ -1206,6 +1306,8 @@ async fn run_scenario(
             ctx.ca_cert_path,
             ctx.work_dir,
             ctx.proxy_port,
+            container_name.as_deref().unwrap_or("glassbox-run"),
+            ctx.proxy_secret,
             ctx.extra_env,
             cmd_str,
             &args,
@@ -1237,14 +1339,17 @@ async fn run_scenario(
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut user_stopped = false;
     let exit_code = if scenario.interactive {
         tokio::select! {
+            biased;
             _ = wait_flag_true(cancel_rx) => {
                 cancelled = true;
                 None
             }
             _ = wait_flag_true(stop_rx) => {
-                Some(0)
+                user_stopped = true;
+                None
             }
             res = child.wait() => {
                 match res {
@@ -1272,23 +1377,27 @@ async fn run_scenario(
             }
         };
         tokio::select! {
+            biased;
             _ = wait_flag_true(cancel_rx) => {
                 cancelled = true;
                 None
             }
             _ = wait_flag_true(stop_rx) => {
-                Some(0)
+                user_stopped = true;
+                None
             }
             code = wait_fut => code
         }
     } else {
         tokio::select! {
+            biased;
             _ = wait_flag_true(cancel_rx) => {
                 cancelled = true;
                 None
             }
             _ = wait_flag_true(stop_rx) => {
-                Some(0)
+                user_stopped = true;
+                None
             }
             res = tokio::time::timeout(timeout, child.wait()) => {
                 match res {
@@ -1309,10 +1418,13 @@ async fn run_scenario(
         Vec::new()
     };
 
-    // Always reap the entire process tree (including detached descendants) on scenario exit.
+    // Always reap the entire local process tree AND force-remove any daemon-managed container.
     containment.kill_all();
     let _ = child.kill().await;
     let _ = child.wait().await;
+    if let Some(ref cname) = container_name {
+        force_remove_container(ctx.sandbox_mode, cname).await;
+    }
 
     if cancelled {
         bail!("Capture cancelled");
@@ -1326,6 +1438,7 @@ async fn run_scenario(
             duration_ms: start_instant.elapsed().as_millis() as u64,
             exit_code,
             timed_out,
+            user_stopped,
         },
         bypassed,
     ))

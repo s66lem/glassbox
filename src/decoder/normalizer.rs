@@ -478,15 +478,58 @@ pub fn extract_fields_from_value(
     }
 }
 
-pub(crate) fn redact_url_full(raw: &str) -> String {
-    static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
-    let qre = QUERY_OR_FRAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential)|sentry[-_]?(?:key|secret))=)([^&\s#]{4,})").unwrap()
-    });
+fn auth_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})(?:$|\s|[,;)'\x22])").unwrap()
+    })
+}
+
+fn known_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:(ghp_|gho_|ghs_|ghu_|ghr_)[A-Za-z0-9]{8,}|(github_pat_)[A-Za-z0-9_]{8,}|(sk-)(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|(AKIA|ASIA)[A-Za-z0-9]{8,}|(xoxb-|xoxp-)[A-Za-z0-9-]{8,}|(AIza)[A-Za-z0-9_-]{8,}|(npm_)[A-Za-z0-9]{8,}|(glpat-)[A-Za-z0-9_-]{8,}|(eyJ)[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
+        )
+        .unwrap()
+    })
+}
+
+/// Strict whole-value redaction for credential-named headers, query keys, and JSON fields.
+/// Never leaves surrounding secret material intact when a value also embeds a URL.
+pub(crate) fn redact_credential_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(scheme), Some(token), None) = (parts.next(), parts.next(), parts.next()) {
+        if scheme.eq_ignore_ascii_case("bearer") && looks_like_bearer_token(token) {
+            return "Bearer <redacted>".to_string();
+        }
+        if scheme.eq_ignore_ascii_case("basic") && looks_like_basic_b64(token) {
+            return "Basic <redacted>".to_string();
+        }
+    }
+    REDACTED.to_string()
+}
+
+pub(crate) fn redact_unstructured_text(raw: &str) -> String {
     static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
+    static JSON_KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    static FORM_KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+
     let ure = USERINFO_RE.get_or_init(|| {
         Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@?#]*:[^/\s@?#]+|[^/\s@:?#]+)(@)").unwrap()
     });
+    let qre = QUERY_OR_FRAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|client[-_]?secret|private[-_]?key|access[-_]?key|secret[-_]?key|secret|token|password|passwd|jwt|dsn|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential)|sentry[-_]?(?:key|secret))=)([^&\s#]+)").unwrap()
+    });
+    let jre = JSON_KV_SECRET_RE.get_or_init(|| {
+        Regex::new(r#"(?i)("(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|jwt|token|authorization|dsn|cookie)"\s*:\s*)"([^"]*)""#).unwrap()
+    });
+    let fre = FORM_KV_SECRET_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(\b(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|jwt|token|dsn)=)([^\s&;,"']+)"#).unwrap()
+    });
+
     let mut s = raw.to_string();
     if ure.is_match(&s) {
         s = ure.replace_all(&s, "${1}<redacted>${3}").into_owned();
@@ -494,32 +537,137 @@ pub(crate) fn redact_url_full(raw: &str) -> String {
     if qre.is_match(&s) {
         s = qre.replace_all(&s, "${1}<redacted>").into_owned();
     }
+    if jre.is_match(&s) {
+        s = jre.replace_all(&s, r#"${1}"<redacted>""#).into_owned();
+    }
+    if fre.is_match(&s) {
+        s = fre.replace_all(&s, "${1}<redacted>").into_owned();
+    }
+    if auth_token_re().is_match(&s) {
+        s = auth_token_re()
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let trail = &whole[caps.get(2).map(|m| m.end() - caps.get(0).unwrap().start()).unwrap_or(whole.len())..];
+                if scheme.eq_ignore_ascii_case("bearer") && looks_like_bearer_token(token) {
+                    format!("Bearer <redacted>{trail}")
+                } else if scheme.eq_ignore_ascii_case("basic") && looks_like_basic_b64(token) {
+                    format!("Basic <redacted>{trail}")
+                } else {
+                    whole.to_string()
+                }
+            })
+            .into_owned();
+    }
+    if known_token_re().is_match(&s) {
+        s = known_token_re()
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                for i in 1..caps.len() {
+                    if let Some(m) = caps.get(i) {
+                        return format!("{}{REDACTED_SUFFIX}", m.as_str());
+                    }
+                }
+                REDACTED.to_string()
+            })
+            .into_owned();
+    }
     s
 }
 
-pub(crate) fn redact_text_credentials(raw: &str) -> String {
-    if let Some(preview) = credential_preview(raw) {
-        return preview;
+fn redact_query_pairs_str(qs: &str) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
+        let path = format!("query.{k}");
+        let safe_val = if is_credential_path(&path) {
+            REDACTED.to_string()
+        } else {
+            redact_query_value(&v)
+        };
+        ser.append_pair(&k, &safe_val);
     }
-    raw.to_string()
+    ser.finish()
+}
+
+pub(crate) fn redact_query_value(v: &str) -> String {
+    // Unpack embedded JSON or base64-encoded JSON query payloads so nested credentials are scrubbed.
+    let trimmed = v.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let redacted = redact_json_value(&parsed, "query", 0);
+            if let Ok(s) = serde_json::to_string(&redacted) {
+                return s;
+            }
+        }
+    }
+    if trimmed.len() >= 16
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        use base64::Engine as _;
+        let mut norm = trimmed.replace('-', "+").replace('_', "/");
+        let rem = norm.len() % 4;
+        if rem != 0 {
+            norm.push_str(&"=".repeat(4 - rem));
+        }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&norm) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let t = text.trim();
+                if (t.starts_with('{') && t.ends_with('}'))
+                    || (t.starts_with('[') && t.ends_with(']'))
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                        let redacted = redact_json_value(&parsed, "query", 0);
+                        if let Ok(s) = serde_json::to_string(&redacted) {
+                            return s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    redact_unstructured_text(v)
+}
+
+pub(crate) fn redact_url_full(raw: &str) -> String {
+    let (before_frag, frag_opt) = match raw.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    let (base, query_opt) = match before_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_frag, None),
+    };
+
+    let mut out = redact_unstructured_text(base);
+    if let Some(q) = query_opt {
+        out.push('?');
+        out.push_str(&redact_query_pairs_str(q));
+    }
+    if let Some(f) = frag_opt {
+        out.push('#');
+        if f.contains('=') {
+            out.push_str(&redact_query_pairs_str(f));
+        } else {
+            out.push_str(&redact_unstructured_text(f));
+        }
+    }
+    out
 }
 
 pub(crate) fn redact_json_value(val: &Value, path: &str, depth: usize) -> Value {
     if depth > 16 {
-        return val.clone();
+        return Value::String("<redacted: max depth exceeded>".to_string());
     }
     match val {
         Value::String(s) => {
             if is_credential_path(path) {
-                if let Some(preview) = credential_preview(s) {
-                    Value::String(preview)
-                } else {
-                    Value::String(REDACTED.to_string())
-                }
-            } else if let Some(preview) = credential_preview(s) {
-                Value::String(preview)
+                Value::String(redact_credential_scalar(s))
             } else {
-                Value::String(s.clone())
+                Value::String(redact_unstructured_text(s))
             }
         }
         Value::Array(arr) => Value::Array(
@@ -528,6 +676,33 @@ pub(crate) fn redact_json_value(val: &Value, path: &str, depth: usize) -> Value 
                 .collect(),
         ),
         Value::Object(map) => {
+            // Lift OTLP `{ "key": "...", "value": { "stringValue": "..." } }` attribute objects
+            // so credential-named OTLP attributes (e.g. `api_key`, `auth_token`) are redacted.
+            if map.len() == 2 {
+                if let (Some(Value::String(otel_key)), Some(otel_val)) =
+                    (map.get("key"), map.get("value"))
+                {
+                    if !otel_key.is_empty() && otel_val.is_object() {
+                        let otel_path = format!("otel.{otel_key}");
+                        let mut out = serde_json::Map::with_capacity(2);
+                        out.insert("key".to_string(), Value::String(otel_key.clone()));
+                        let redacted_val = if let Some(inner_map) = otel_val.as_object() {
+                            let mut inner_out = serde_json::Map::with_capacity(inner_map.len());
+                            for (vk, vv) in inner_map {
+                                inner_out.insert(
+                                    vk.clone(),
+                                    redact_json_value(vv, &otel_path, depth + 1),
+                                );
+                            }
+                            Value::Object(inner_out)
+                        } else {
+                            redact_json_value(otel_val, &otel_path, depth + 1)
+                        };
+                        out.insert("value".to_string(), redacted_val);
+                        return Value::Object(out);
+                    }
+                }
+            }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 let child_path = if path.is_empty() {

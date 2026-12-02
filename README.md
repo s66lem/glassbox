@@ -109,15 +109,35 @@ glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
 # Interactive recording (use the app, then press Enter or Ctrl+C to stop and analyze)
 glassbox audit --interactive -- /path/to/app
 
-# Verify whether standard opt-out env vars (DO_NOT_TRACK=1, etc.) silence telemetry
+# Verify whether standard opt-out env vars (DO_NOT_TRACK=1, etc.) silence telemetry (runs target twice)
 glassbox audit --verify-opt-out --npm create-next-app -- --help
 
-# Run inside an optional read-only Docker/Podman container sandbox and export redacted HAR 1.2
+# One-command Python or Cargo subcommand audits
+glassbox audit --uvx ruff -- --version
+glassbox audit --cargo clippy -- --version
+
+# Run inside an optional read-only Docker/Podman container sandbox (note: disables host PID-tree bypass watcher)
 glassbox audit --sandbox docker --sandbox-image node:22-alpine --har out.har -- node -v
 
 # Export any saved snapshot to redacted HAR 1.2
 glassbox export prisma-cli 6.6.0 --format har -o prisma.har
+```
 
+**GitHub Actions (`action.yml`):**
+
+```yaml
+- uses: s66lem/glassbox@v0.3.0
+  with:
+    command: "./my-cli --version"   # or use npm / uvx / cargo
+    min-score: "80"
+    verify-opt-out: "true"
+    sarif-file: "glassbox.sarif"
+    upload-sarif: "true"
+```
+
+Outputs `score`, `grade`, `health`, `report-path`, and `sarif-path`, and writes a privacy summary to `$GITHUB_STEP_SUMMARY`.
+
+```bash
 # Capture, decode, diff, and rebuild site/ for a multi-version profile
 glassbox run-profile profiles/prisma-cli.json
 

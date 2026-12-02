@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 struct WorkspaceMutex(Mutex<bool>);
@@ -41,15 +41,19 @@ impl Drop for WorkspaceMutexGuard {
     }
 }
 
-fn workspace_publish_mutex(lock_dir: &Path) -> Arc<WorkspaceMutex> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<WorkspaceMutex>>>> = OnceLock::new();
-    let key = fs::canonicalize(lock_dir).unwrap_or_else(|_| lock_dir.to_path_buf());
+fn workspace_publish_mutex(lock_dir: &Path) -> Result<Arc<WorkspaceMutex>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<WorkspaceMutex>>>> = OnceLock::new();
+    let key = fs::canonicalize(lock_dir)
+        .with_context(|| format!("Failed to canonicalize publish lock dir {}", lock_dir.display()))?;
     let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map_lock.lock().unwrap_or_else(|p| p.into_inner());
-    Arc::clone(
-        map.entry(key)
-            .or_insert_with(|| Arc::new(WorkspaceMutex(Mutex::new(false)))),
-    )
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let fresh = Arc::new(WorkspaceMutex(Mutex::new(false)));
+    map.insert(key, Arc::downgrade(&fresh));
+    Ok(fresh)
 }
 
 fn tuple_fingerprint(parts: &[&str]) -> String {
@@ -1330,7 +1334,7 @@ struct PublishLockGuard {
 fn acquire_publish_lock(lock_dir: &Path, cancel: Option<&AtomicBool>) -> Result<PublishLockGuard> {
     let deadline = Instant::now() + Duration::from_secs(5);
     create_dir_all_durable(lock_dir)?;
-    let ws_mutex = workspace_publish_mutex(lock_dir);
+    let ws_mutex = workspace_publish_mutex(lock_dir)?;
     let proc_guard = loop {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             bail!("Publication cancelled during shutdown");
@@ -2736,8 +2740,12 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
         && check_non_symlink(&legacy_rec, &mut errors) == Some(true)
         && manifest_state == Some(false)
     {
-        match (ver_dir.canonicalize(), legacy_rec.canonicalize()) {
-            (Ok(c_ver), Ok(c_rec)) if c_ver.starts_with(&canon_root) && c_rec.starts_with(&c_ver) => {
+        let c_ver_res = ver_dir.canonicalize();
+        let c_rec_res = legacy_rec.canonicalize();
+        match (c_ver_res, c_rec_res) {
+            (Ok(c_ver), Ok(c_rec))
+                if c_ver.starts_with(&canon_root) && c_rec.starts_with(&c_ver) =>
+            {
                 match fs::remove_file(&c_rec) {
                     Ok(()) => {
                         dirty_dirs.insert(c_ver.clone());
@@ -2747,10 +2755,18 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
                 }
                 candidate_dirs.push(c_ver);
             }
-            (Err(err), _) | (_, Err(err)) if err.kind() != std::io::ErrorKind::NotFound => {
-                errors.push(format!("canonicalize {}: {err}", legacy_rec.display()));
+            (v_res, r_res) => {
+                if let Err(err) = v_res {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("canonicalize {}: {err}", ver_dir.display()));
+                    }
+                }
+                if let Err(err) = r_res {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("canonicalize {}: {err}", legacy_rec.display()));
+                    }
+                }
             }
-            _ => {}
         }
     }
     // Remove now-empty capture subdirectories bottom-up, then flush every surviving capture

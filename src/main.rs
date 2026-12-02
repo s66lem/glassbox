@@ -6,7 +6,9 @@ use glassbox::capture::harness::{
 use glassbox::classifier::disclosure::{build_telemetry_report, enforce_min_score};
 use glassbox::diff::engine::diff_telemetry_reports;
 use glassbox::har::write_har;
-use glassbox::opt_out::{build_opt_out_env, evaluate_opt_out, parse_env_assignment};
+use glassbox::opt_out::{
+    build_opt_out_env, evaluate_opt_out, inconclusive_opt_out, parse_env_assignment,
+};
 use glassbox::policy::{evaluate_policy, load_policy, PrivacyPolicy};
 use glassbox::sarif::write_sarif;
 use glassbox::site::{
@@ -240,12 +242,12 @@ struct AuditArgs {
     #[arg(long)]
     hold_ms: Option<u64>,
     /// Interactive recording mode: keep capturing until you press Enter (or Ctrl+C), then analyze
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["hold_ms", "verify_opt_out", "opt_out_env"])]
     interactive: bool,
     /// Automatically re-run with standard telemetry opt-out variables (DO_NOT_TRACK=1, etc.) to verify if opt-outs work
     #[arg(long)]
     verify_opt_out: bool,
-    /// Extra KEY=VALUE opt-out environment variable(s) to apply during --verify-opt-out
+    /// Extra KEY=VALUE opt-out environment variable(s) to apply (implies --verify-opt-out)
     #[arg(long = "opt-out-env", value_name = "KEY=VAL")]
     opt_out_env: Vec<String>,
     /// Isolation backend: env (default clean-room) or docker/podman OS container
@@ -399,7 +401,12 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
         ns.grade_label, ns.bottom_line
     );
     if let Some(ref opt) = report.opt_out_verification {
-        println!("  Opt-Out Check [{}]: {}", opt.status.label(), opt.summary);
+        let label = if opt.status_label.is_empty() {
+            opt.status.label()
+        } else {
+            opt.status_label.as_str()
+        };
+        println!("[opt-out] {label}: {}", opt.summary);
     }
     if report.health != RunHealth::Ok {
         for note in &report.health_notes {
@@ -619,7 +626,84 @@ fn validate_package_spec(kind: &str, raw: &str) -> Result<String> {
     {
         bail!("Invalid --{kind} package specification: '{raw}'");
     }
+    match kind {
+        "npm" => {
+            if trimmed.contains("://")
+                || trimmed.starts_with("file:")
+                || trimmed.starts_with("git+")
+                || trimmed.starts_with("github:")
+                || trimmed.starts_with('.')
+                || trimmed.starts_with('/')
+                || trimmed.contains('\\')
+            {
+                bail!("--npm only accepts registry package specs (e.g. 'pkg' or '@scope/pkg@1.0.0'): '{raw}'");
+            }
+            let (pkg_name, ver_opt) = if let Some(rest) = trimmed.strip_prefix('@') {
+                if let Some(ver) = ver_opt_from(rest) {
+                    (&trimmed[..trimmed.len() - ver.len() - 1], Some(ver))
+                } else {
+                    (trimmed, None)
+                }
+            } else if let Some((n, v)) = trimmed.split_once('@') {
+                (n, Some(v))
+            } else {
+                (trimmed, None)
+            };
+            let valid_name = !pkg_name.is_empty()
+                && pkg_name.split('/').count() <= 2
+                && pkg_name.split('/').all(|seg| {
+                    let seg = seg.strip_prefix('@').unwrap_or(seg);
+                    !seg.is_empty()
+                        && !seg.starts_with('.')
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+                });
+            let valid_ver = ver_opt.is_none_or(|v| {
+                !v.is_empty()
+                    && v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'^' | b'~' | b'+')
+                    })
+            });
+            if !valid_name || !valid_ver {
+                bail!("Invalid npm registry package spec: '{raw}'");
+            }
+        }
+        "uvx" => {
+            if trimmed.contains("://")
+                || trimmed.starts_with('.')
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || !trimmed.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'-' | b'_' | b'=' | b'[' | b']' | b',' | b'+' | b'@')
+                })
+            {
+                bail!("--uvx only accepts PyPI package specs (e.g. 'ruff' or 'ruff==0.8.0'): '{raw}'");
+            }
+        }
+        "cargo" => {
+            if trimmed.starts_with('+')
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                bail!("--cargo only accepts a single cargo subcommand name (e.g. 'clippy', 'audit'): '{raw}'");
+            }
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "publish" | "login" | "logout" | "owner" | "yank" | "install" | "uninstall"
+            ) {
+                bail!("Refusing sensitive cargo subcommand '--cargo {trimmed}'");
+            }
+        }
+        _ => {}
+    }
     Ok(trimmed.to_string())
+}
+
+fn ver_opt_from(scoped_without_leading_at: &str) -> Option<&str> {
+    scoped_without_leading_at.split_once('@').map(|(_, v)| v)
 }
 
 fn infer_package_display_name(pkg: &str) -> String {
@@ -742,6 +826,12 @@ async fn main() -> Result<()> {
             }
             let run_opt_out_check = verify_opt_out || !extra_opt_out.is_empty();
             let sandbox_mode: SandboxMode = sandbox.into();
+            if interactive && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                bail!("--interactive requires an interactive terminal (TTY); use --hold-ms for non-interactive runs");
+            }
+            if npm.is_some() && sandbox_mode != SandboxMode::Env {
+                bail!("--npm installs packages on the host and cannot be combined with --sandbox docker|podman; run `npx` inside --sandbox instead");
+            }
 
             let (npm_package, command_opt, scenario_args, inferred_name, desc_label) =
                 if let Some(pkg_raw) = npm {
@@ -876,34 +966,67 @@ async fn main() -> Result<()> {
             let mut report = build_telemetry_report(&cap.manifest, &cap.records);
 
             if run_opt_out_check {
-                println!("\n=== Verifying telemetry opt-out for {} ===", profile.name);
+                println!("[opt-out] Verifying telemetry opt-out for {}...", profile.name);
                 let opt_env = build_opt_out_env(&extra_opt_out);
                 let applied_keys: Vec<String> = opt_env.keys().cloned().collect();
                 let mut opt_version = profile.versions[0].clone();
                 opt_version.version = format!("{}-opt-out", opt_version.version);
                 opt_version.env.extend(opt_env);
-                let opt_temp = tempfile::TempDir::new()
-                    .context("Failed to create temp directory for opt-out verification")?;
                 let mut opt_profile = profile.clone();
                 for sc in &mut opt_profile.scenarios {
                     sc.interactive = false;
                 }
-                let opt_cap = run_clean_room_capture_with_options(
-                    &opt_profile,
-                    &opt_version,
-                    opt_temp.path(),
-                    CaptureOptions {
-                        on_record: None,
-                        cancel_rx: None,
-                        stop_rx: None,
-                        sandbox_mode,
-                        sandbox_image,
-                    },
-                )
-                .await?;
-                let opt_report = build_telemetry_report(&opt_cap.manifest, &opt_cap.records);
-                report.opt_out_verification =
-                    Some(evaluate_opt_out(&report, &opt_report, applied_keys));
+                match tempfile::TempDir::new() {
+                    Ok(opt_temp) => {
+                        let opt_res = run_clean_room_capture_with_options(
+                            &opt_profile,
+                            &opt_version,
+                            opt_temp.path(),
+                            CaptureOptions {
+                                on_record: None,
+                                cancel_rx: None,
+                                stop_rx: None,
+                                sandbox_mode,
+                                sandbox_image,
+                            },
+                        )
+                        .await;
+                        if let Err(close_err) = opt_temp.close() {
+                            eprintln!("[opt-out] warning: failed to remove temp dir: {close_err}");
+                        }
+                        match opt_res {
+                            Ok(opt_cap) => {
+                                let opt_report =
+                                    build_telemetry_report(&opt_cap.manifest, &opt_cap.records);
+                                report.opt_out_verification = Some(evaluate_opt_out(
+                                    &report,
+                                    &opt_report,
+                                    applied_keys,
+                                ));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[opt-out] warning: opt-out re-run failed (keeping baseline report): {err:#}"
+                                );
+                                report.opt_out_verification = Some(inconclusive_opt_out(
+                                    &report,
+                                    applied_keys,
+                                    format!("Opt-out re-run failed: {err}"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[opt-out] warning: failed to create temp dir (keeping baseline report): {err:#}"
+                        );
+                        report.opt_out_verification = Some(inconclusive_opt_out(
+                            &report,
+                            applied_keys,
+                            format!("Opt-out verification setup failed: {err}"),
+                        ));
+                    }
+                }
             }
 
             let expected_report_path = root
@@ -948,7 +1071,7 @@ async fn main() -> Result<()> {
                 ExportFormat::Har => {
                     write_har(&output, manifest.as_ref(), &records)?;
                     println!(
-                        "[export] Wrote redacted HAR 1.2 ({} entries) -> {}",
+                        "[har] Wrote redacted HAR 1.2 ({} entries) -> {}",
                         records.len(),
                         display_out_path(&output)
                     );

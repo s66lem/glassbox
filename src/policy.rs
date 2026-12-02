@@ -168,7 +168,7 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
     }
     if policy.deny_proxy_bypass && !report.bypassed_proxy_endpoints.is_empty() {
         for ep in &report.bypassed_proxy_endpoints {
-            let target = format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port);
+            let target = ep.display_endpoint();
             let mut item = violation(
                 "denyProxyBypass",
                 format!("Target bypassed proxy with direct connection to {target}"),

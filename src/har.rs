@@ -1,7 +1,8 @@
 use crate::decoder::normalizer::{
-    is_credential_path, redact_json_value, redact_text_credentials, redact_url_full,
+    is_credential_path, redact_credential_scalar, redact_json_value, redact_query_value,
+    redact_unstructured_text, redact_url_full,
 };
-use crate::decoder::payload::decode_request_body;
+use crate::decoder::payload::decode_request_body_for_path;
 use crate::site::atomic_write_file;
 use crate::types::{CaptureManifest, CaptureRecord};
 use anyhow::{Context, Result};
@@ -17,14 +18,9 @@ fn redact_headers_to_har(headers: &BTreeMap<String, String>) -> Vec<Value> {
             let lower = k.to_ascii_lowercase();
             let path = format!("header.{lower}");
             let safe_val = if is_credential_path(&path) {
-                let preview = redact_text_credentials(v);
-                if preview == *v {
-                    "<redacted>".to_string()
-                } else {
-                    preview
-                }
+                redact_credential_scalar(v)
             } else {
-                redact_text_credentials(v)
+                redact_unstructured_text(v)
             };
             json!({ "name": k, "value": safe_val })
         })
@@ -41,7 +37,7 @@ fn redact_query_to_har(query: &str) -> Vec<Value> {
             let safe_val = if is_credential_path(&path) {
                 "<redacted>".to_string()
             } else {
-                redact_text_credentials(&v)
+                redact_query_value(&v)
             };
             json!({ "name": k.into_owned(), "value": safe_val })
         })
@@ -64,7 +60,7 @@ fn build_redacted_post_data(rec: &CaptureRecord) -> Option<Value> {
         return Some(json!({ "mimeType": mime, "text": "" }));
     }
 
-    let decoded = decode_request_body(&raw_body, &rec.request_headers);
+    let decoded = decode_request_body_for_path(&raw_body, &rec.request_headers, Some(&rec.path));
     if let Some(ref structured) = decoded.structured {
         let redacted = redact_json_value(structured, "", 0);
         let text = serde_json::to_string(&redacted).unwrap_or_default();
@@ -76,7 +72,7 @@ fn build_redacted_post_data(rec: &CaptureRecord) -> Option<Value> {
     }
 
     if let Ok(text) = std::str::from_utf8(&raw_body) {
-        let safe_text = redact_text_credentials(text);
+        let safe_text = redact_unstructured_text(text);
         return Some(json!({
             "mimeType": mime,
             "text": safe_text,
@@ -90,9 +86,17 @@ fn build_redacted_post_data(rec: &CaptureRecord) -> Option<Value> {
 }
 
 /// Builds a redacted HAR 1.2 JSON document from captured records.
-/// Every URL, query parameter, header, and decoded request body is scrubbed of credentials
-/// before serialization so exported `.har` files are safe to share or inspect in DevTools.
+/// Every URL, query parameter, header, decoded request body, and error message is scrubbed of
+/// credentials before serialization so exported `.har` files are safe to share or inspect.
 pub fn build_har_log(manifest: Option<&CaptureManifest>, records: &[CaptureRecord]) -> Value {
+    build_har_log_with_note(manifest, records, None)
+}
+
+pub fn build_har_log_with_note(
+    manifest: Option<&CaptureManifest>,
+    records: &[CaptureRecord],
+    extra_note: Option<&str>,
+) -> Value {
     let entries: Vec<Value> = records
         .iter()
         .map(|rec| {
@@ -105,6 +109,7 @@ pub fn build_har_log(manifest: Option<&CaptureManifest>, records: &[CaptureRecor
                 .unwrap_or_default();
             let query_string = redact_query_to_har(&rec.query);
             let post_data = build_redacted_post_data(rec);
+            let safe_err = rec.error.as_deref().map(redact_unstructured_text);
 
             let http_version = match rec.protocol.as_str() {
                 "ws" | "wss" => "WebSocket",
@@ -163,23 +168,27 @@ pub fn build_har_log(manifest: Option<&CaptureManifest>, records: &[CaptureRecor
                     "elapsedMs": rec.elapsed_ms,
                     "process": rec.process,
                     "outcome": rec.outcome,
-                    "error": rec.error,
+                    "error": safe_err,
                 }
             });
-            if let Some(ref err) = rec.error {
+            if let Some(ref err) = safe_err {
                 entry["comment"] = json!(err);
             }
             entry
         })
         .collect();
 
-    let comment = manifest.map(|m| {
-        format!(
+    let mut comment_parts = Vec::new();
+    if let Some(m) = manifest {
+        comment_parts.push(format!(
             "Glassbox clean-room capture of {} {} (redacted HAR 1.2 export)",
             m.app_name,
             crate::version_label(&m.version)
-        )
-    });
+        ));
+    }
+    if let Some(note) = extra_note {
+        comment_parts.push(note.to_string());
+    }
 
     let mut log = json!({
         "version": "1.2",
@@ -189,8 +198,8 @@ pub fn build_har_log(manifest: Option<&CaptureManifest>, records: &[CaptureRecor
         },
         "entries": entries,
     });
-    if let Some(c) = comment {
-        log["comment"] = json!(c);
+    if !comment_parts.is_empty() {
+        log["comment"] = json!(comment_parts.join(" — "));
     }
     json!({ "log": log })
 }

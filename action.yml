@@ -7,8 +7,21 @@ branding:
 
 inputs:
   command:
-    description: "Target command and arguments to audit (passed after `--`, parsed safely without eval)"
-    required: true
+    description: "Target command and arguments to audit (passed after `--`; optional when npm, uvx, or cargo is set)"
+    required: false
+    default: ""
+  npm:
+    description: "Install and audit an npm registry package in an isolated sandbox (with --ignore-scripts)"
+    required: false
+    default: ""
+  uvx:
+    description: "Audit a Python CLI package via uvx inside the clean-room sandbox"
+    required: false
+    default: ""
+  cargo:
+    description: "Audit a Cargo subcommand inside the clean-room sandbox"
+    required: false
+    default: ""
   name:
     description: "Display name for the audited app"
     required: false
@@ -26,9 +39,21 @@ inputs:
     required: false
     default: ""
   verify-opt-out:
-    description: "Re-run with standard telemetry opt-out variables (DO_NOT_TRACK=1, etc.) ('true' or 'false')"
+    description: "Re-run with standard telemetry opt-out variables (DO_NOT_TRACK=1, etc.; runs target twice)"
     required: false
     default: "false"
+  opt-out-env:
+    description: "Newline-separated KEY=VALUE opt-out env overrides (implies verify-opt-out)"
+    required: false
+    default: ""
+  sandbox:
+    description: "Isolation backend: env (default), docker, or podman"
+    required: false
+    default: "env"
+  sandbox-image:
+    description: "Container image for sandbox=docker|podman (default: alpine:3.20)"
+    required: false
+    default: ""
   min-score:
     description: "Fail the workflow if the privacy score is withheld or below this threshold (0..100)"
     required: false
@@ -62,9 +87,9 @@ inputs:
     required: false
     default: "false"
   glassbox-version:
-    description: "Glassbox release tag to install (e.g. 'v0.3.0' or 'latest')"
+    description: "Pinned Glassbox release tag (e.g. 'v0.3.0'), 'latest', or 'system' to use a pre-installed binary"
     required: false
-    default: "latest"
+    default: "v0.3.0"
   working-directory:
     description: "Working directory for running the audit"
     required: false
@@ -97,19 +122,27 @@ runs:
         GLASSBOX_VERSION: ${{ inputs.glassbox-version }}
       run: |
         set -euo pipefail
-        if command -v glassbox >/dev/null 2>&1; then
+        if ! [[ "${GLASSBOX_VERSION}" =~ ^(system|latest|v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?)$ ]]; then
+          echo "Invalid glassbox-version '${GLASSBOX_VERSION}' (expected 'vX.Y.Z', 'latest', or 'system')" >&2
+          exit 1
+        fi
+        if [ "${GLASSBOX_VERSION}" = "system" ]; then
+          if ! command -v glassbox >/dev/null 2>&1; then
+            echo "glassbox-version=system requested, but 'glassbox' is not on PATH" >&2
+            exit 1
+          fi
           echo "Using pre-installed glassbox: $(glassbox --version)"
           exit 0
         fi
+
         OS="$(uname -s)"
         ARCH="$(uname -m)"
         case "${OS}-${ARCH}" in
           Linux-x86_64)   TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
-          Linux-aarch64)  TARGET="aarch64-unknown-linux-gnu"; EXT="tar.gz" ;;
           Darwin-arm64)   TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
           Darwin-x86_64)  TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
           MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
-          *) echo "Unsupported runner platform: ${OS}-${ARCH}" >&2; exit 1 ;;
+          *) echo "No prebuilt Glassbox release asset for runner platform: ${OS}-${ARCH}" >&2; exit 1 ;;
         esac
 
         if [ "${GLASSBOX_VERSION}" = "latest" ]; then
@@ -124,9 +157,9 @@ runs:
         curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
         curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 
-        EXPECTED="$(grep -E "  ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
-        if [ -z "${EXPECTED}" ]; then
-          echo "Could not find SHA-256 checksum for ${ASSET}" >&2
+        EXPECTED="$(awk -v asset="${ASSET}" '$2 == asset { print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
+        if [ -z "${EXPECTED}" ] || [ "$(printf '%s\n' "${EXPECTED}" | wc -l)" -ne 1 ]; then
+          echo "Could not find unique SHA-256 checksum for ${ASSET}" >&2
           exit 1
         fi
         if command -v sha256sum >/dev/null 2>&1; then
@@ -140,13 +173,19 @@ runs:
         fi
 
         BIN_DIR="${RUNNER_TEMP}/glassbox-bin"
+        rm -rf "${BIN_DIR}"
         mkdir -p "${BIN_DIR}"
         if [ "${EXT}" = "tar.gz" ]; then
           tar -xzf "${TMP_DIR}/${ASSET}" -C "${BIN_DIR}"
         else
           unzip -q "${TMP_DIR}/${ASSET}" -d "${BIN_DIR}"
         fi
-        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+        # Release archives unpack into a top-level glassbox-<target>/ directory.
+        INSTALL_DIR="${BIN_DIR}/glassbox-${TARGET}"
+        if [ ! -d "${INSTALL_DIR}" ]; then
+          INSTALL_DIR="${BIN_DIR}"
+        fi
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
 
     - name: Run Glassbox Audit
       id: run
@@ -154,11 +193,17 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         GB_COMMAND: ${{ inputs.command }}
+        GB_NPM: ${{ inputs.npm }}
+        GB_UVX: ${{ inputs.uvx }}
+        GB_CARGO: ${{ inputs.cargo }}
         GB_NAME: ${{ inputs.name }}
         GB_VERSION: ${{ inputs.version }}
         GB_ELECTRON: ${{ inputs.electron }}
         GB_HOLD_MS: ${{ inputs.hold-ms }}
         GB_VERIFY_OPT_OUT: ${{ inputs.verify-opt-out }}
+        GB_OPT_OUT_ENV: ${{ inputs.opt-out-env }}
+        GB_SANDBOX: ${{ inputs.sandbox }}
+        GB_SANDBOX_IMAGE: ${{ inputs.sandbox-image }}
         GB_MIN_SCORE: ${{ inputs.min-score }}
         GB_POLICY: ${{ inputs.policy }}
         GB_SARIF: ${{ inputs.sarif-file }}
@@ -166,10 +211,22 @@ runs:
         GB_BASELINE: ${{ inputs.baseline-report }}
         GB_FAIL_REGRESSION: ${{ inputs.fail-on-regression }}
         GB_FAIL_INCONCLUSIVE: ${{ inputs.fail-on-inconclusive }}
-        GB_DATA_DIR: ${{ runner.temp }}/glassbox-workspace
       run: |
         set -euo pipefail
-        mkdir -p "${GB_DATA_DIR}"
+        PYTHON_BIN=""
+        if command -v python3 >/dev/null 2>&1; then
+          PYTHON_BIN="python3"
+        elif command -v python >/dev/null 2>&1; then
+          PYTHON_BIN="python"
+        else
+          echo "Python 3 is required to parse arguments and format step summaries." >&2
+          exit 1
+        fi
+
+        GB_DATA_DIR="$(mktemp -d "${RUNNER_TEMP}/glassbox-ws-XXXXXX")"
+        CMD_FILE="$(mktemp "${RUNNER_TEMP}/glassbox-cmd-XXXXXX")"
+        trap 'rm -f "$CMD_FILE"' EXIT
+
         VER="${GB_VERSION:-${GITHUB_SHA:0:7}}"
         [ -n "${VER}" ] || VER="ci"
 
@@ -178,65 +235,94 @@ runs:
         [ "${GB_ELECTRON}" = "true" ] && ARGS+=(--electron)
         [ -n "${GB_HOLD_MS}" ] && ARGS+=(--hold-ms "${GB_HOLD_MS}")
         [ "${GB_VERIFY_OPT_OUT}" = "true" ] && ARGS+=(--verify-opt-out)
+        if [ -n "${GB_OPT_OUT_ENV}" ]; then
+          while IFS= read -r kv; do
+            [ -n "${kv}" ] && ARGS+=(--opt-out-env "${kv}")
+          done <<< "${GB_OPT_OUT_ENV}"
+        fi
+        [ -n "${GB_SANDBOX}" ] && ARGS+=(--sandbox "${GB_SANDBOX}")
+        [ -n "${GB_SANDBOX_IMAGE}" ] && ARGS+=(--sandbox-image "${GB_SANDBOX_IMAGE}")
+        [ -n "${GB_NPM}" ] && ARGS+=(--npm "${GB_NPM}")
+        [ -n "${GB_UVX}" ] && ARGS+=(--uvx "${GB_UVX}")
+        [ -n "${GB_CARGO}" ] && ARGS+=(--cargo "${GB_CARGO}")
         [ -n "${GB_MIN_SCORE}" ] && ARGS+=(--min-score "${GB_MIN_SCORE}")
         [ -n "${GB_POLICY}" ] && ARGS+=(--policy "${GB_POLICY}")
         [ -n "${GB_SARIF}" ] && ARGS+=(--sarif "${GB_SARIF}")
         [ -n "${GB_HAR}" ] && ARGS+=(--har "${GB_HAR}")
 
-        # Split GB_COMMAND safely via Python shlex (no shell eval).
-        mapfile -t CMD_PARTS < <(python3 -c 'import os, shlex; print("\n".join(shlex.split(os.environ["GB_COMMAND"])))')
-        ARGS+=(-- "${CMD_PARTS[@]}")
+        if [ -n "${GB_COMMAND}" ]; then
+          "${PYTHON_BIN}" -c 'import os, shlex, sys; sys.stdout.buffer.write(b"\0".join(p.encode("utf-8") for p in shlex.split(os.environ["GB_COMMAND"])) + b"\0")' > "${CMD_FILE}"
+          mapfile -d '' CMD_PARTS < "${CMD_FILE}"
+          ARGS+=(-- "${CMD_PARTS[@]}")
+        fi
 
         AUDIT_EXIT=0
         glassbox "${ARGS[@]}" || AUDIT_EXIT=$?
 
         REPORT_PATH="$(find "${GB_DATA_DIR}/data/reports" -type f -name '*.json' | head -n 1 || true)"
-        echo "report_path=${REPORT_PATH}" >> "${GITHUB_OUTPUT}"
-        echo "sarif_path=${GB_SARIF}" >> "${GITHUB_OUTPUT}"
 
-        if [ -n "${REPORT_PATH}" ] && [ -f "${REPORT_PATH}" ]; then
-          python3 - "${REPORT_PATH}" "${GITHUB_OUTPUT}" "${GITHUB_STEP_SUMMARY:-}" <<'PY'
-        import json, sys
-        rep_path, out_path, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
-        with open(rep_path, "r", encoding="utf-8") as f:
-            r = json.load(f)
-        ns = r.get("normalSummary", {})
-        score = ns.get("privacyScore")
-        grade = ns.get("privacyGrade", "—")
-        health = r.get("health", "unknown")
+        "${PYTHON_BIN}" - "${REPORT_PATH}" "${GB_SARIF}" "${GITHUB_OUTPUT}" "${GITHUB_STEP_SUMMARY:-}" <<'PY'
+        import json, os, secrets, sys
+
+        rep_path, sarif_path, out_path, summary_path = sys.argv[1:5]
+
+        def write_output(fh, key, val):
+            delim = f"GB_EOF_{secrets.token_hex(12)}"
+            fh.write(f"{key}<<{delim}\n{val}\n{delim}\n")
+
+        def md_cell(s):
+            return str(s or "").replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+        score_val, grade_val, health_val = "", "—", "unknown"
+        report = None
+        if rep_path and os.path.isfile(rep_path):
+            with open(rep_path, "r", encoding="utf-8") as f:
+                report = json.load(f)
+            ns = report.get("normalSummary", {})
+            s = ns.get("privacyScore")
+            score_val = "" if s is None else str(s)
+            grade_val = str(ns.get("privacyGrade", "—"))
+            health_val = str(report.get("health", "unknown"))
+
         with open(out_path, "a", encoding="utf-8") as out:
-            out.write(f"score={'' if score is None else score}\n")
-            out.write(f"grade={grade}\n")
-            out.write(f"health={health}\n")
-        if summary_path:
-            score_str = f"{score}{'*' if ns.get('scoreProvisional') else ''}/100 ({grade})" if score is not None else "— (withheld)"
+            write_output(out, "report_path", rep_path)
+            write_output(out, "sarif_path", sarif_path)
+            write_output(out, "score", score_val)
+            write_output(out, "grade", grade_val)
+            write_output(out, "health", health_val)
+
+        if report and summary_path:
+            ns = report.get("normalSummary", {})
+            score = ns.get("privacyScore")
+            score_str = f"{score}{'*' if ns.get('scoreProvisional') else ''}/100 ({grade_val})" if score is not None else "— (withheld)"
             lines = [
-                f"## Glassbox Privacy Audit — {r.get('appName', '')} ({r.get('version', '')})",
+                f"## Glassbox Privacy Audit — {md_cell(report.get('appName'))} ({md_cell(report.get('version'))})",
                 "",
                 "| Metric | Value |",
                 "| --- | --- |",
-                f"| Privacy Score | **{score_str}** |",
-                f"| Verdict | {ns.get('gradeLabel', '')} |",
-                f"| Capture Health | `{health}` |",
-                f"| Requests / Domains | {r.get('summary', {}).get('totalRequests', 0)} reqs / {r.get('summary', {}).get('uniqueDomains', 0)} domains ({r.get('summary', {}).get('telemetryDomains', 0)} telemetry) |",
+                f"| Privacy Score | **{md_cell(score_str)}** |",
+                f"| Verdict | {md_cell(ns.get('gradeLabel'))} |",
+                f"| Capture Health | `{md_cell(health_val)}` |",
+                f"| Requests / Domains | {report.get('summary', {}).get('totalRequests', 0)} reqs / {report.get('summary', {}).get('uniqueDomains', 0)} domains ({report.get('summary', {}).get('telemetryDomains', 0)} telemetry) |",
             ]
-            opt = r.get("optOutVerification")
+            opt = report.get("optOutVerification")
             if opt:
-                lines.append(f"| Opt-Out Check | `{opt.get('status')}` — {opt.get('summary', '')} |")
-            bypass = r.get("bypassedProxyEndpoints") or []
+                label = opt.get("statusLabel") or opt.get("status")
+                lines.append(f"| Opt-Out Check | {md_cell(label)} — {md_cell(opt.get('summary'))} |")
+            bypass = report.get("bypassedProxyEndpoints") or []
             if bypass:
-                lines.append(f"| Proxy Bypass | {len(bypass)} direct outbound connection(s) |")
-            lines += ["", ns.get("bottomLine", ""), ""]
+                lines.append(f"| Uninspected Direct Connections | {len(bypass)} |")
+            lines += ["", md_cell(ns.get("bottomLine")), ""]
             with open(summary_path, "a", encoding="utf-8") as s:
                 s.write("\n".join(lines))
         PY
-        fi
 
         DIFF_EXIT=0
         if [ -n "${GB_BASELINE}" ] && [ -n "${REPORT_PATH}" ] && [ -f "${REPORT_PATH}" ]; then
-          DIFF_ARGS=(--data-dir "${GB_DATA_DIR}" diff "${GB_BASELINE}" "${REPORT_PATH}")
+          DIFF_ARGS=(--data-dir "${GB_DATA_DIR}" diff)
           [ "${GB_FAIL_REGRESSION}" = "true" ] && DIFF_ARGS+=(--fail-on-regression)
           [ "${GB_FAIL_INCONCLUSIVE}" = "true" ] && DIFF_ARGS+=(--fail-on-inconclusive)
+          DIFF_ARGS+=(-- "${GB_BASELINE}" "${REPORT_PATH}")
           glassbox "${DIFF_ARGS[@]}" || DIFF_EXIT=$?
         fi
 
