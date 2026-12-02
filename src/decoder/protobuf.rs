@@ -20,17 +20,16 @@ impl OtlpSignal {
             return Self::Unknown;
         };
         // Exact gRPC full method paths (case-sensitive per gRPC/Protobuf specification)
-        // and exact standard OTLP HTTP/protobuf routes.
+        // and exact standard OTLP HTTP/protobuf routes (no trailing-slash normalization).
         match p {
-            "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => Self::Traces,
-            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => Self::Metrics,
-            "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => Self::Logs,
-            _ => match p.trim_end_matches('/') {
-                "/v1/traces" => Self::Traces,
-                "/v1/metrics" => Self::Metrics,
-                "/v1/logs" => Self::Logs,
-                _ => Self::Unknown,
-            },
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export" | "/v1/traces" => {
+                Self::Traces
+            }
+            "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" | "/v1/metrics" => {
+                Self::Metrics
+            }
+            "/opentelemetry.proto.collector.logs.v1.LogsService/Export" | "/v1/logs" => Self::Logs,
+            _ => Self::Unknown,
         }
     }
 }
@@ -729,12 +728,30 @@ fn decode_otlp_protobuf_bounded(
     Some(json!({ root_key: resource_entries }))
 }
 
+/// Payload codec inside gRPC 5-byte length-prefixed frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrpcPayloadCodec {
+    /// Default `application/grpc` or `application/grpc+proto` (OTLP/Protobuf only).
+    Proto,
+    /// `application/grpc+json` (strict UTF-8 JSON only).
+    Json,
+}
+
 /// Decodes gRPC 5-byte length-prefixed framing (`[compressed: u8][length: u32 BE][message]`)
 /// with bounded cumulative decompression and field budgets. Returns `(decoded_value, is_otlp)`.
 pub fn decode_grpc_framed(
     buf: &[u8],
     grpc_encoding: Option<&str>,
     path: Option<&str>,
+) -> Option<(Value, bool)> {
+    decode_grpc_framed_with_codec(buf, grpc_encoding, path, GrpcPayloadCodec::Proto)
+}
+
+pub fn decode_grpc_framed_with_codec(
+    buf: &[u8],
+    grpc_encoding: Option<&str>,
+    path: Option<&str>,
+    codec: GrpcPayloadCodec,
 ) -> Option<(Value, bool)> {
     if buf.len() < 5 {
         return None;
@@ -790,15 +807,21 @@ pub fn decode_grpc_framed(
             return None;
         }
 
-        if let Some(otlp) = decode_otlp_protobuf_bounded(&msg_bytes, signal, &mut field_budget) {
-            any_otlp = true;
-            messages.push(otlp);
-        } else if let Some(pb) = decode_level_bounded(&msg_bytes, 0, &mut field_budget) {
-            messages.push(pb);
-        } else if let Ok(v) = serde_json::from_slice::<Value>(&msg_bytes) {
-            messages.push(v);
-        } else {
-            return None;
+        match codec {
+            GrpcPayloadCodec::Json => {
+                let v = serde_json::from_slice::<Value>(&msg_bytes).ok()?;
+                messages.push(v);
+            }
+            GrpcPayloadCodec::Proto => {
+                if let Some(otlp) = decode_otlp_protobuf_bounded(&msg_bytes, signal, &mut field_budget)
+                {
+                    any_otlp = true;
+                    messages.push(otlp);
+                } else {
+                    let pb = decode_level_bounded(&msg_bytes, 0, &mut field_budget)?;
+                    messages.push(pb);
+                }
+            }
         }
     }
 

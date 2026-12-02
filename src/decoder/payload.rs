@@ -2,7 +2,8 @@ use crate::decoder::cbor::{decode_cbor, decode_cbor_with_mode};
 use crate::decoder::decompress::decompress_payload;
 use crate::decoder::msgpack::decode_msgpack;
 use crate::decoder::protobuf::{
-    decode_grpc_framed, decode_otlp_protobuf_for_path, decode_protobuf_wire,
+    decode_grpc_framed_with_codec, decode_otlp_protobuf_for_path, decode_protobuf_wire,
+    GrpcPayloadCodec,
 };
 use crate::types::{DecodedPayload, PayloadEncoding, PayloadFormat};
 use base64::Engine as _;
@@ -264,6 +265,43 @@ pub fn decode_request_body_for_path(
     let encodings = decomp.encodings;
     let mut warnings = decomp.warnings;
 
+    if media_type == "application/grpc" || media_type.starts_with("application/grpc+") {
+        let grpc_codec = match media_type.as_str() {
+            "application/grpc" | "application/grpc+proto" => Some(GrpcPayloadCodec::Proto),
+            "application/grpc+json" => Some(GrpcPayloadCodec::Json),
+            _ => None,
+        };
+        if let Some(codec) = grpc_codec {
+            if let Some((val, is_otlp)) =
+                decode_grpc_framed_with_codec(&buffer, grpc_encoding, path, codec)
+            {
+                return DecodedPayload {
+                    encodings,
+                    format: if is_otlp {
+                        PayloadFormat::OtlpProtobuf
+                    } else {
+                        PayloadFormat::Grpc
+                    },
+                    raw_bytes: raw_body.len(),
+                    decoded_bytes: buffer.len(),
+                    structured: Some(val),
+                    decode_warnings: warnings,
+                };
+            }
+        }
+        warnings.push(format!(
+            "Declared {media_type} payload failed gRPC frame decoding."
+        ));
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Binary,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: None,
+            decode_warnings: warnings,
+        };
+    }
+
     if matches!(
         media_type.as_str(),
         "application/msgpack" | "application/x-msgpack" | "application/vnd.msgpack"
@@ -303,34 +341,6 @@ pub fn decode_request_body_for_path(
             };
         }
         warnings.push(format!("Declared {media_type} payload failed CBOR decoding."));
-        return DecodedPayload {
-            encodings,
-            format: PayloadFormat::Binary,
-            raw_bytes: raw_body.len(),
-            decoded_bytes: buffer.len(),
-            structured: None,
-            decode_warnings: warnings,
-        };
-    }
-
-    if media_type == "application/grpc" || media_type.starts_with("application/grpc+") {
-        if let Some((val, is_otlp)) = decode_grpc_framed(&buffer, grpc_encoding, path) {
-            return DecodedPayload {
-                encodings,
-                format: if is_otlp {
-                    PayloadFormat::OtlpProtobuf
-                } else {
-                    PayloadFormat::Grpc
-                },
-                raw_bytes: raw_body.len(),
-                decoded_bytes: buffer.len(),
-                structured: Some(val),
-                decode_warnings: warnings,
-            };
-        }
-        warnings.push(format!(
-            "Declared {media_type} payload failed gRPC frame or protobuf decoding."
-        ));
         return DecodedPayload {
             encodings,
             format: PayloadFormat::Binary,

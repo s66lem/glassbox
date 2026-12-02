@@ -632,9 +632,7 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
     if !exited {
         return None;
     }
-    let rem = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(Duration::from_millis(100));
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
     let bytes = rx.recv_timeout(rem).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }

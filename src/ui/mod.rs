@@ -1340,6 +1340,7 @@ async fn handle_http(
                 {
                     Ok(cap) => {
                         let mut report = build_telemetry_report(&cap.manifest, &cap.records);
+                        let mut opt_out_cancelled_by_user = false;
                         if verify_opt_out {
                             update_job(&bg_state, &bg_job_id, |j| {
                                 j.interactive = false;
@@ -1380,6 +1381,7 @@ async fn handle_http(
                                         return;
                                     }
                                     if *cancel_rx.borrow() {
+                                        opt_out_cancelled_by_user = true;
                                         report.opt_out_verification = Some(inconclusive_opt_out(
                                             &report,
                                             applied_keys,
@@ -1418,14 +1420,15 @@ async fn handle_http(
                             }
                         }
                         let root_for_save = bg_state.root.clone();
-                        let opt_out_cancelled_by_user =
-                            verify_opt_out && *cancel_rx.borrow() && !bg_state.shutting_down_flag.load(Ordering::SeqCst);
                         let publish_cancel = Arc::new(AtomicBool::new(
                             bg_state.shutting_down_flag.load(Ordering::SeqCst)
                                 || (!opt_out_cancelled_by_user && *cancel_rx.borrow()),
                         ));
                         let publish_cancel_bg = Arc::clone(&publish_cancel);
                         let mut cancel_watch = cancel_rx.clone();
+                        if opt_out_cancelled_by_user {
+                            let _ = cancel_watch.borrow_and_update();
+                        }
                         let watch_task = tokio::spawn(async move {
                             if opt_out_cancelled_by_user {
                                 // Only cancel baseline publication if a new cancel/shutdown arrives.
@@ -1437,8 +1440,11 @@ async fn handle_http(
                             }
                         });
                         let cancel_rx_for_pub = cancel_rx.clone();
+                        let shutting_down_for_pub = Arc::clone(&bg_state.shutting_down_flag);
                         let save_res = run_tracked_publish(&bg_state, move || {
-                            if !opt_out_cancelled_by_user && *cancel_rx_for_pub.borrow() {
+                            if shutting_down_for_pub.load(Ordering::SeqCst)
+                                || (!opt_out_cancelled_by_user && *cancel_rx_for_pub.borrow())
+                            {
                                 publish_cancel.store(true, Ordering::SeqCst);
                                 anyhow::bail!("Publication cancelled");
                             }
@@ -1572,14 +1578,30 @@ async fn handle_http(
                     {
                         Ok(cap) => {
                             let root_for_save = bg_state.root.clone();
-                            let cancel_flag = Arc::clone(&bg_state.shutting_down_flag);
+                            let publish_cancel = Arc::new(AtomicBool::new(
+                                bg_state.shutting_down_flag.load(Ordering::SeqCst)
+                                    || *cancel_rx.borrow(),
+                            ));
+                            let publish_cancel_bg = Arc::clone(&publish_cancel);
+                            let mut cancel_watch = cancel_rx.clone();
+                            let watch_task = tokio::spawn(async move {
+                                if cancel_watch.wait_for(|v| *v).await.is_ok() {
+                                    publish_cancel_bg.store(true, Ordering::SeqCst);
+                                }
+                            });
+                            let cancel_rx_for_pub = cancel_rx.clone();
                             // Save each version report without rebuilding the site; rebuild once after the batch.
                             let save_res = run_tracked_publish(&bg_state, move || {
+                                if *cancel_rx_for_pub.borrow() {
+                                    publish_cancel.store(true, Ordering::SeqCst);
+                                    anyhow::bail!("Publication cancelled");
+                                }
                                 let rep = build_telemetry_report(&cap.manifest, &cap.records);
-                                persist_report_only(&root_for_save, &rep, &cancel_flag)?;
+                                persist_report_only(&root_for_save, &rep, &publish_cancel)?;
                                 Ok(rep)
                             })
                             .await;
+                            watch_task.abort();
                             match save_res {
                                 Ok(rep) => reports.push(rep),
                                 Err(err) => {
@@ -1607,17 +1629,32 @@ async fn handle_http(
                 }
                 let root_for_diffs = bg_state.root.clone();
                 let reports_for_diffs = reports.clone();
-                let cancel_flag = Arc::clone(&bg_state.shutting_down_flag);
-                if let Err(err) = run_tracked_publish(&bg_state, move || {
+                let publish_cancel = Arc::new(AtomicBool::new(
+                    bg_state.shutting_down_flag.load(Ordering::SeqCst) || *cancel_rx.borrow(),
+                ));
+                let publish_cancel_bg = Arc::clone(&publish_cancel);
+                let mut cancel_watch = cancel_rx.clone();
+                let watch_task = tokio::spawn(async move {
+                    if cancel_watch.wait_for(|v| *v).await.is_ok() {
+                        publish_cancel_bg.store(true, Ordering::SeqCst);
+                    }
+                });
+                let cancel_rx_for_pub = cancel_rx.clone();
+                let diff_res = run_tracked_publish(&bg_state, move || {
+                    if *cancel_rx_for_pub.borrow() {
+                        publish_cancel.store(true, Ordering::SeqCst);
+                        anyhow::bail!("Publication cancelled");
+                    }
                     let diffs: Vec<VersionDiff> = reports_for_diffs
                         .windows(2)
                         .map(|pair| diff_telemetry_reports(&pair[0], &pair[1]))
                         .collect();
-                    publish_profile_diffs_and_site(&root_for_diffs, &diffs, Some(&cancel_flag))?;
+                    publish_profile_diffs_and_site(&root_for_diffs, &diffs, Some(&publish_cancel))?;
                     Ok(())
                 })
-                .await
-                {
+                .await;
+                watch_task.abort();
+                if let Err(err) = diff_res {
                     update_job(&bg_state, &bg_job_id, |j| {
                         j.status = "error".into();
                         j.message = format!("Diff/site save failed: {err}");

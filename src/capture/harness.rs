@@ -1354,7 +1354,11 @@ async fn force_remove_container(mode: SandboxMode, container_name: &str) -> bool
                 return true;
             }
             let lower = stderr.to_ascii_lowercase();
-            if lower.contains("no such container") || lower.contains("not found") {
+            let name_lower = container_name.to_ascii_lowercase();
+            let missing_container = lower.contains("no such container")
+                || lower.contains("no container with name or id")
+                || (lower.contains(&name_lower) && lower.contains("not found"));
+            if missing_container {
                 return true;
             }
             eprintln!(

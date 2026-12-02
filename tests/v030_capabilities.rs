@@ -962,6 +962,27 @@ fn otlp_metrics_gauge_zero_attr_and_decoder_strictness() {
     let dec_non_otlp_path =
         decode_request_body_for_path(&empty_trace, &headers, Some("/custom/v1/traces"));
     assert_ne!(dec_non_otlp_path.format, PayloadFormat::OtlpProtobuf);
+    let dec_trailing_slash =
+        decode_request_body_for_path(&empty_trace, &headers, Some("/v1/traces/"));
+    assert_ne!(dec_trailing_slash.format, PayloadFormat::OtlpProtobuf);
+
+    // Declared application/grpc+json parses gRPC-framed strict JSON only and rejects protobuf wire bytes
+    let mut grpc_json_h = BTreeMap::new();
+    grpc_json_h.insert("content-type".into(), "application/grpc+json".into());
+    let json_msg = br#"{"event":"ping"}"#;
+    let mut grpc_json_frame = vec![0u8];
+    grpc_json_frame.extend_from_slice(&(json_msg.len() as u32).to_be_bytes());
+    grpc_json_frame.extend_from_slice(json_msg);
+    let dec_grpc_json = decode_request_body(&grpc_json_frame, &grpc_json_h);
+    assert_eq!(dec_grpc_json.format, PayloadFormat::Grpc);
+    assert_eq!(dec_grpc_json.structured.unwrap()["event"], "ping");
+
+    let mut grpc_pb_as_json = vec![0u8];
+    grpc_pb_as_json.extend_from_slice(&(empty_trace.len() as u32).to_be_bytes());
+    grpc_pb_as_json.extend_from_slice(&empty_trace);
+    let dec_grpc_bad_json = decode_request_body(&grpc_pb_as_json, &grpc_json_h);
+    assert_eq!(dec_grpc_bad_json.format, PayloadFormat::Binary);
+    assert!(!dec_grpc_bad_json.decode_warnings.is_empty());
 
     // 3. Declared application/cbor scalar succeeds; malformed declared application/cbor returns Binary (not Text!)
     let mut cbor_h = BTreeMap::new();
