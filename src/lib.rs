@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 /// Formats a snapshot version label consistently across CLI, GUI, static site, and reports:
 /// `"local"` -> `"(local)"`, `"v1.0"` -> `"v1.0"`, `"1.0.0"` -> `"v1.0.0"`.
 pub fn version_label(version: &str) -> String {
-    if version.eq_ignore_ascii_case("local") {
+    if version.is_empty() {
+        String::new()
+    } else if version.eq_ignore_ascii_case("local") {
         "(local)".to_string()
     } else if version.starts_with('v') || version.starts_with('V') {
         version.to_string()

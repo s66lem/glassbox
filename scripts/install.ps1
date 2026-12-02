@@ -4,7 +4,7 @@
 .DESCRIPTION
     Supports two modes:
       - Local repo install:  .\scripts\install.ps1 -Local
-      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.2.2]
+      - GitHub Release:      .\scripts\install.ps1 -Repo owner/glassbox [-Version v0.2.3]
     Installs binaries to %LOCALAPPDATA%\Glassbox\bin, seeds starter profiles into
     %LOCALAPPDATA%\Glassbox\profiles (without overwriting existing files), adds the bin
     directory to the User PATH, and creates a Start Menu shortcut for Glassbox.
@@ -23,14 +23,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Enforce TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework defaults can otherwise allow older TLS).
-try {
-    $proto = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    if ([Enum]::IsDefined([Net.SecurityProtocolType], "Tls13")) {
-        $proto = $proto -bor [Net.SecurityProtocolType]::Tls13
-    }
-    [Net.ServicePointManager]::SecurityProtocol = $proto
-} catch {}
+# Enforce TLS 1.2+ ONLY (drop legacy SSL3 / TLS 1.0 / TLS 1.1 defaults on Windows PowerShell 5.1).
+$proto = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::IsDefined([Net.SecurityProtocolType], "Tls13")) {
+    $proto = $proto -bor [Net.SecurityProtocolType]::Tls13
+}
+[Net.ServicePointManager]::SecurityProtocol = $proto
 
 function Ensure-Dir([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -79,11 +77,17 @@ function Resolve-LatestReleaseTag([string]$RepoSlug) {
             return $tag
         }
     }
-    $api = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ "User-Agent" = "glassbox-installer" } -UseBasicParsing
-    if ($api -and $api.tag_name) {
-        $tag = [string]$api.tag_name
-        Assert-ValidTag $tag "resolved release tag"
-        return $tag
+    $apiTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("glassbox-api-" + [Guid]::NewGuid().ToString("N") + ".json")
+    try {
+        Download-HttpsFile "https://api.github.com/repos/$RepoSlug/releases/latest" $apiTmp
+        $api = Get-Content -LiteralPath $apiTmp -Raw | ConvertFrom-Json
+        if ($api -and $api.tag_name) {
+            $tag = [string]$api.tag_name
+            Assert-ValidTag $tag "resolved release tag"
+            return $tag
+        }
+    } finally {
+        Remove-Item -LiteralPath $apiTmp -Force -ErrorAction SilentlyContinue
     }
     throw "Failed to resolve latest release tag for $RepoSlug"
 }
@@ -194,9 +198,11 @@ if (-not $Local) {
     }
 }
 
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$DataDir = [System.IO.Path]::GetFullPath($DataDir)
-$defaultDataDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Glassbox"))
+# Resolve relative paths against PowerShell's current location (not the process CWD, which can
+# diverge after Set-Location).
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
+$defaultDataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $env:LOCALAPPDATA "Glassbox"))
 
 Ensure-Dir $InstallDir
 Ensure-Dir $DataDir
@@ -272,9 +278,10 @@ if ($Local) {
     }
 }
 
+$isCustomDataDir = -not $DataDir.Equals($defaultDataDir, [StringComparison]::OrdinalIgnoreCase)
 if (-not $NoPath) {
     Add-UserPath $InstallDir
-    if (-not $DataDir.Equals($defaultDataDir, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($isCustomDataDir) {
         [Environment]::SetEnvironmentVariable("GLASSBOX_HOME", $DataDir, "User")
         $env:GLASSBOX_HOME = $DataDir
         Write-Host "[glassbox] Set User GLASSBOX_HOME=$DataDir"
@@ -292,4 +299,6 @@ Write-Host "  Data dir:  $DataDir"
 Write-Host "  Run:       glassbox-gui   (or: glassbox audit -- node -v)"
 if (-not $NoPath) {
     Write-Host "  Note:      Open a new terminal if 'glassbox' is not yet found on PATH."
+} elseif ($isCustomDataDir) {
+    Write-Host "  Note:      Set GLASSBOX_HOME=$DataDir so glassbox uses your custom data directory."
 }

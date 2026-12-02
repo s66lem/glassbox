@@ -42,10 +42,13 @@ Prebuilt release archives (`glassbox` + `glassbox-gui` + starter profiles) are v
 irm https://github.com/s66lem/glassbox/releases/latest/download/install.ps1 | iex
 ```
 
-**macOS / Linux** — installs to `~/.local/bin` (pass flags after `sh -s --`, e.g. `--version v0.2.2`):
+**macOS / Linux** — installs to `~/.local/bin`:
 
 ```bash
 curl -fsSL https://github.com/s66lem/glassbox/releases/latest/download/install.sh | sh
+
+# Optional: pin a specific release tag
+curl -fsSL https://github.com/s66lem/glassbox/releases/latest/download/install.sh | sh -s -- --version v0.2.3
 ```
 
 <details>
@@ -54,7 +57,10 @@ curl -fsSL https://github.com/s66lem/glassbox/releases/latest/download/install.s
 Requires Rust 1.92+ for the default GUI build (`tao`/`wry` in `Cargo.lock`). On Linux, the GUI build needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libx11-dev`, `libdbus-1-dev` and an X11 window handle (or XWayland). Windows uses preinstalled WebView2; macOS uses system `WKWebView`.
 
 ```bash
-# Build both CLI (`glassbox`) and desktop GUI (`glassbox-gui`)
+# Install directly from GitHub via Cargo
+cargo install --git https://github.com/s66lem/glassbox
+
+# Or build both CLI (`glassbox`) and desktop GUI (`glassbox-gui`) from a clone
 cargo build --release --bins
 
 # CLI-only build without desktop GUI dependencies

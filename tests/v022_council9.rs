@@ -76,6 +76,7 @@ fn json_record(host: &str, path: &str, query: &str, headers: Value, body: Value)
 
 #[test]
 fn version_label_formats_local_prefixed_and_semver_consistently() {
+    assert_eq!(version_label(""), "");
     assert_eq!(version_label("local"), "(local)");
     assert_eq!(version_label("LOCAL"), "(local)");
     assert_eq!(version_label("v1.2.3"), "v1.2.3");
@@ -337,7 +338,7 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
 
     // Also publish an Unchanged diff and verify static page omits `(0)` pill.
     let diff = diff_telemetry_reports(&report, &report);
-    publish_diff(root, &diff, false, None).unwrap();
+    let (diff_json, diff_md) = publish_diff(root, &diff, false, None).unwrap();
     let site_dir = root.join("site");
     build_static_site(
         &root.join("data/reports"),
@@ -350,7 +351,7 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     assert!(!idx.contains("(0)"), "0-delta pill should be omitted on Unchanged diff");
     assert!(verify_published_site(&site_dir));
 
-    // Delete via UI API and confirm raw captures are purged and /api/records returns [].
+    // Delete via UI API and confirm raw captures AND orphaned diffs are purged and /api/records returns [].
     let mut server = start_ui_server(root.to_path_buf(), 0).await.unwrap();
     let stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -370,6 +371,8 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
     assert!(!cap_dir.join("records.jsonl").exists());
     assert!(!cap_dir.join("manifest.json").exists());
+    assert!(!diff_json.exists(), "orphaned diff JSON should be purged on delete");
+    assert!(!diff_md.exists(), "orphaned diff Markdown should be purged on delete");
 
     let rec_req = Request::builder()
         .method(Method::GET)
@@ -384,16 +387,47 @@ async fn delete_purges_raw_captures_and_journal_resumes_interrupted_cleanup() {
     assert_eq!(recs, json!([]));
     server.stop().await;
 
-    // Simulate a crash leaving a pending deletion journal + stranded backup file, then resume.
-    let stranded = root.join("data/reports/.stranded.tmp");
-    fs::create_dir_all(stranded.parent().unwrap()).unwrap();
-    fs::write(&stranded, b"stale").unwrap();
+    // 1. Simulate a pre-swap crash (`stage: "staged"` with matching `previousIndexSha`):
+    //    `resume_pending_deletions` must roll back `backup -> original` cleanly.
+    let orig = root.join("data/reports/rollback.json");
+    let bak = root.join("data/reports/.rollback.tmp");
+    fs::create_dir_all(orig.parent().unwrap()).unwrap();
+    fs::write(&bak, b"{\"kept\":true}").unwrap();
+    let cur_idx_bytes = fs::read(site_dir.join("index.html")).unwrap();
+    let cur_idx_sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&cur_idx_bytes))
+    };
     let journal = root.join("data/.pending-delete.json");
     fs::write(
         &journal,
         serde_json::to_vec(&json!([{
             "slug": "purge-app",
             "version": "1.0.0",
+            "stage": "staged",
+            "previousIndexSha": cur_idx_sha,
+            "stagedFiles": [{
+                "original": orig.to_string_lossy(),
+                "backup": bak.to_string_lossy()
+            }]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    resume_pending_deletions(root).unwrap();
+    assert!(orig.exists(), "pre-swap crash must restore backup to original");
+    assert!(!bak.exists());
+    assert!(!journal.exists());
+
+    // 2. Simulate a post-commit crash (`stage: "committed"`) leaving a stranded backup file.
+    let stranded = root.join("data/reports/.stranded.tmp");
+    fs::write(&stranded, b"stale").unwrap();
+    fs::write(
+        &journal,
+        serde_json::to_vec(&json!([{
+            "slug": "purge-app",
+            "version": "1.0.0",
+            "stage": "committed",
             "backups": [stranded.to_string_lossy()]
         }]))
         .unwrap(),

@@ -1862,38 +1862,56 @@ fn commit_diff_locked(root: &Path, diff: &VersionDiff) -> Result<(PathBuf, PathB
         diff.to_version.as_str(),
     );
 
-    // 1. Scan ALL matching `.json` files across `data/diffs/` to find the single global newest.
+    // 1. Scan ALL matching `.json` files across `data/diffs/` without following symlinks or opening FIFOs.
     let mut matching: Vec<(PathBuf, VersionDiff)> = Vec::new();
-    let mut stack = vec![diffs_root];
-    while let Some(curr) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&curr) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(existing) = fs::File::open(&p)
-                .ok()
-                .and_then(|f| {
-                    serde_json::from_reader::<_, VersionDiff>(std::io::BufReader::new(f)).ok()
-                })
-            else {
+    if let Ok(canon_diffs_root) = diffs_root.canonicalize() {
+        let mut stack = vec![canon_diffs_root.clone()];
+        while let Some(curr) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&curr) else {
                 continue;
             };
-            if (
-                existing.effective_from_slug(),
-                existing.from_version.as_str(),
-                existing.app_slug.as_str(),
-                existing.to_version.as_str(),
-            ) == target_key
-            {
-                matching.push((p, existing));
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = entry.path();
+                if ft.is_dir() {
+                    if let Ok(cp) = p.canonicalize() {
+                        if cp.starts_with(&canon_diffs_root) {
+                            stack.push(cp);
+                        }
+                    }
+                    continue;
+                }
+                if !ft.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(cp) = p.canonicalize() else {
+                    continue;
+                };
+                if !cp.starts_with(&canon_diffs_root) {
+                    continue;
+                }
+                let Some(existing) = fs::File::open(&cp)
+                    .ok()
+                    .and_then(|f| {
+                        serde_json::from_reader::<_, VersionDiff>(std::io::BufReader::new(f)).ok()
+                    })
+                else {
+                    continue;
+                };
+                if (
+                    existing.effective_from_slug(),
+                    existing.from_version.as_str(),
+                    existing.app_slug.as_str(),
+                    existing.to_version.as_str(),
+                ) == target_key
+                {
+                    matching.push((cp, existing));
+                }
             }
         }
     }
@@ -2340,43 +2358,63 @@ pub fn publish_report(
         .join(safe_path_segment(&report.app_slug))
         .join(format!("{}.json", safe_path_segment(&report.version)));
 
-    // Guard against stale writes and collect any older legacy-named report files for this snapshot.
+    // Guard against stale writes and collect any older legacy-named report files for this snapshot
+    // without following symlinks or opening non-regular files (e.g., FIFOs).
     let mut superseded_legacy = Vec::new();
-    let mut stack = vec![reports_root.clone()];
-    while let Some(curr) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&curr) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                let Some(existing) = fs::File::open(&p)
-                    .ok()
-                    .and_then(|f| {
-                        serde_json::from_reader::<_, TelemetryReport>(std::io::BufReader::new(f))
-                            .ok()
-                    })
-                else {
+    let canon_out_path = out_path.canonicalize().ok();
+    if let Ok(canon_reports_root) = reports_root.canonicalize() {
+        let mut stack = vec![canon_reports_root.clone()];
+        while let Some(curr) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&curr) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                if existing.app_slug == report.app_slug && existing.version == report.version {
-                    if compare_timestamps(&existing.generated_at, &report.generated_at)
-                        == std::cmp::Ordering::Greater
-                    {
-                        if rebuild_site {
-                            build_static_site_locked(
-                                &reports_root,
-                                &root.join("data").join("diffs"),
-                                &root.join("site"),
-                                &root.join("assets").join("icon.svg"),
-                            )?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = entry.path();
+                if ft.is_dir() {
+                    if let Ok(cp) = p.canonicalize() {
+                        if cp.starts_with(&canon_reports_root) {
+                            stack.push(cp);
                         }
-                        return Ok(p);
                     }
-                    if p != out_path {
-                        superseded_legacy.push(p);
+                } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let Ok(cp) = p.canonicalize() else {
+                        continue;
+                    };
+                    if !cp.starts_with(&canon_reports_root) {
+                        continue;
+                    }
+                    let Some(existing) = fs::File::open(&cp)
+                        .ok()
+                        .and_then(|f| {
+                            serde_json::from_reader::<_, TelemetryReport>(std::io::BufReader::new(f))
+                                .ok()
+                        })
+                    else {
+                        continue;
+                    };
+                    if existing.app_slug == report.app_slug && existing.version == report.version {
+                        if compare_timestamps(&existing.generated_at, &report.generated_at)
+                            == std::cmp::Ordering::Greater
+                        {
+                            if rebuild_site {
+                                build_static_site_locked(
+                                    &reports_root,
+                                    &root.join("data").join("diffs"),
+                                    &root.join("site"),
+                                    &root.join("assets").join("icon.svg"),
+                                )?;
+                            }
+                            return Ok(cp);
+                        }
+                        if canon_out_path.as_ref() != Some(&cp) && cp != out_path {
+                            superseded_legacy.push(cp);
+                        }
                     }
                 }
             }
@@ -2445,11 +2483,37 @@ pub fn publish_report(
     Ok(out_path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeleteStage {
+    Staged,
+    Committed,
+}
+
+fn default_delete_stage() -> DeleteStage {
+    DeleteStage::Committed
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedFilePair {
+    original: PathBuf,
+    backup: PathBuf,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingDeleteEntry {
     slug: String,
     version: String,
+    #[serde(default = "default_delete_stage")]
+    stage: DeleteStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_index_sha: Option<String>,
+    #[serde(default)]
+    staged_files: Vec<StagedFilePair>,
+    /// Legacy field retained for compatibility with journals written by v0.2.2.
+    #[serde(default)]
     backups: Vec<PathBuf>,
 }
 
@@ -2458,7 +2522,8 @@ fn pending_delete_journal_path(root: &Path) -> PathBuf {
 }
 
 /// Removes raw capture manifests and their associated `recordsFile` for `(slug, version)` under
-/// `data/captures/` without following symlinks.
+/// `data/captures/` without following symlinks. Keeps a manifest intact if its `recordsFile` fails
+/// to unlink so subsequent retries retain the exact records filename.
 fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result<()> {
     let captures_dir = root.join("data").join("captures");
     let canon_root = match captures_dir.canonicalize() {
@@ -2489,7 +2554,10 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
             let p = entry.path();
             let ft = match entry.file_type() {
                 Ok(ft) => ft,
-                Err(_) => continue,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", p.display()));
+                    continue;
+                }
             };
             if ft.is_symlink() {
                 continue;
@@ -2505,23 +2573,46 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if name_str.starts_with("manifest") && name_str.ends_with(".json") {
-                    if let Ok(bytes) = fs::read(&p) {
-                        if let Ok(mf) = serde_json::from_slice::<crate::types::CaptureManifest>(&bytes) {
-                            if mf.app_slug == slug && mf.version == version {
-                                if let Some(parent) = p.parent() {
-                                    if let Some(rec_name) = Path::new(&mf.records_file).file_name() {
-                                        let rec_path = parent.join(rec_name);
-                                        if let Err(err) = fs::remove_file(&rec_path) {
-                                            if err.kind() != std::io::ErrorKind::NotFound {
-                                                errors.push(format!("{}: {err}", rec_path.display()));
-                                            }
+                    let bytes = match fs::read(&p) {
+                        Ok(b) => b,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            errors.push(format!("Failed to read capture manifest {}: {err}", p.display()));
+                            continue;
+                        }
+                    };
+                    let mf = match serde_json::from_slice::<crate::types::CaptureManifest>(&bytes) {
+                        Ok(mf) => mf,
+                        Err(err) => {
+                            errors.push(format!("Failed to parse capture manifest {}: {err}", p.display()));
+                            continue;
+                        }
+                    };
+                    if mf.app_slug == slug && mf.version == version {
+                        let mut records_removed = true;
+                        if let Some(parent) = p.parent() {
+                            if let Some(rec_name) = Path::new(&mf.records_file).file_name() {
+                                let rec_path = parent.join(rec_name);
+                                // Do not follow a symlinked records file.
+                                let is_symlink = fs::symlink_metadata(&rec_path)
+                                    .map(|m| m.file_type().is_symlink())
+                                    .unwrap_or(false);
+                                if !is_symlink {
+                                    if let Err(err) = fs::remove_file(&rec_path) {
+                                        if err.kind() != std::io::ErrorKind::NotFound {
+                                            records_removed = false;
+                                            errors.push(format!("{}: {err}", rec_path.display()));
                                         }
                                     }
                                 }
-                                if let Err(err) = fs::remove_file(&p) {
-                                    if err.kind() != std::io::ErrorKind::NotFound {
-                                        errors.push(format!("{}: {err}", p.display()));
-                                    }
+                            }
+                        }
+                        // Only delete the manifest AFTER its records file was removed so retries never
+                        // lose track of `records-<run_id>.jsonl`.
+                        if records_removed {
+                            if let Err(err) = fs::remove_file(&p) {
+                                if err.kind() != std::io::ErrorKind::NotFound {
+                                    errors.push(format!("{}: {err}", p.display()));
                                 }
                             }
                         }
@@ -2530,18 +2621,31 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
             }
         }
     }
-    // Also remove legacy manifest-less `captures/<safe_slug>/<safe_ver>/records.jsonl`.
-    let legacy_dir = canon_root
-        .join(safe_path_segment(slug))
-        .join(safe_path_segment(version));
-    let legacy_rec = legacy_dir.join("records.jsonl");
-    if !legacy_dir.join("manifest.json").exists() && legacy_rec.is_file() {
-        if let Err(err) = fs::remove_file(&legacy_rec) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                errors.push(format!("{}: {err}", legacy_rec.display()));
+    // Also remove legacy manifest-less `captures/<safe_slug>/<safe_ver>/records.jsonl`, verifying
+    // no path component is a symlink and the target stays strictly inside `canon_root`.
+    let slug_dir = canon_root.join(safe_path_segment(slug));
+    let ver_dir = slug_dir.join(safe_path_segment(version));
+    let legacy_rec = ver_dir.join("records.jsonl");
+    let safe_legacy = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(false)
+    };
+    if safe_legacy(&slug_dir)
+        && safe_legacy(&ver_dir)
+        && safe_legacy(&legacy_rec)
+        && !ver_dir.join("manifest.json").exists()
+    {
+        if let (Ok(c_ver), Ok(c_rec)) = (ver_dir.canonicalize(), legacy_rec.canonicalize()) {
+            if c_ver.starts_with(&canon_root) && c_rec.starts_with(&c_ver) {
+                if let Err(err) = fs::remove_file(&c_rec) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!("{}: {err}", c_rec.display()));
+                    }
+                }
+                candidate_dirs.push(c_ver);
             }
         }
-        candidate_dirs.push(legacy_dir);
     }
     // Remove now-empty capture subdirectories bottom-up.
     candidate_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
@@ -2568,8 +2672,12 @@ pub fn resume_pending_deletions(root: &Path) -> Result<()> {
 }
 
 /// Resumes and completes any pending deletion journal entries persisted across crashes or prior
-/// cleanup failures. Removes the journal only when every backup, capture, and site artifact purge
-/// succeeds cleanly.
+/// cleanup failures:
+/// - `Staged` entries whose site index was NOT yet flipped are rolled back cleanly (`backup -> original`).
+/// - `Committed` entries (or `Staged` entries whose site index already flipped to a valid generation)
+///   purge backups, raw captures, and superseded site generations/objects.
+///
+/// Removes the journal only when every rollback/purge succeeds cleanly.
 fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     let journal_path = pending_delete_journal_path(root);
     let bytes = match fs::read(&journal_path) {
@@ -2579,12 +2687,59 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     };
     let entries: Vec<PendingDeleteEntry> = serde_json::from_slice(&bytes)
         .with_context(|| format!("Failed to parse deletion journal {}", journal_path.display()))?;
+    let site_dir = root.join("site");
+    let current_index_sha = fs::read(site_dir.join("index.html"))
+        .ok()
+        .map(|b| sha256_hex(&b));
+    let site_valid = verify_published_site(&site_dir);
+
     let mut remaining: Vec<PendingDeleteEntry> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut any_committed = false;
+
     for entry in entries {
+        let is_committed = entry.stage == DeleteStage::Committed
+            || (site_valid && current_index_sha != entry.previous_index_sha);
+
+        if !is_committed {
+            // Crash occurred before `site/index.html` flipped: roll back any renamed files cleanly.
+            let mut rollback_remaining = Vec::new();
+            for pair in entry.staged_files {
+                if pair.backup.exists() {
+                    if let Err(err) = fs::rename(&pair.backup, &pair.original) {
+                        errors.push(format!(
+                            "Rollback {} -> {} failed: {err}",
+                            pair.backup.display(),
+                            pair.original.display()
+                        ));
+                        rollback_remaining.push(pair);
+                    } else if let Some(parent) = pair.original.parent() {
+                        let _ = sync_parent_dir(parent);
+                    }
+                }
+            }
+            if !rollback_remaining.is_empty() {
+                remaining.push(PendingDeleteEntry {
+                    slug: entry.slug,
+                    version: entry.version,
+                    stage: DeleteStage::Staged,
+                    previous_index_sha: entry.previous_index_sha,
+                    staged_files: rollback_remaining,
+                    backups: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        any_committed = true;
         let mut entry_failed = false;
         let mut remaining_backups = Vec::new();
-        for backup in entry.backups {
+        let all_backups = entry
+            .staged_files
+            .into_iter()
+            .map(|p| p.backup)
+            .chain(entry.backups);
+        for backup in all_backups {
             match fs::remove_file(&backup) {
                 Ok(()) => {
                     if let Some(parent) = backup.parent() {
@@ -2607,16 +2762,20 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
             remaining.push(PendingDeleteEntry {
                 slug: entry.slug,
                 version: entry.version,
+                stage: DeleteStage::Committed,
+                previous_index_sha: None,
+                staged_files: Vec::new(),
                 backups: remaining_backups,
             });
         }
     }
-    let site_dir = root.join("site");
-    if site_dir.join("index.html").exists() {
+
+    if any_committed && site_dir.join("index.html").exists() {
         if let Err(err) = purge_superseded_site_artifacts(&site_dir) {
             errors.push(err.to_string());
         }
     }
+
     if errors.is_empty() {
         let _ = fs::remove_file(&journal_path);
         if let Some(parent) = journal_path.parent() {
@@ -2626,14 +2785,71 @@ fn complete_pending_deletions_locked(root: &Path) -> Result<()> {
     } else {
         let _ = atomic_write_file(&journal_path, serde_json::to_string(&remaining)?.as_bytes());
         bail!(
-            "Snapshot unpublished, but post-delete purge is incomplete (will retry on next operation): {}",
+            "Post-delete cleanup is incomplete (will retry on next operation): {}",
             errors.join("; ")
         );
     }
 }
 
-/// Deletes all stored copies of one report identity (plus raw captures and superseded site
-/// generations/objects) with crash-safe journaling so a legacy copy cannot resurface.
+/// Collects diff JSON files (and their `.md` siblings) under `data/diffs/` that reference
+/// `(slug, version)` as either the baseline or target snapshot, without following symlinks.
+fn find_diffs_referencing_snapshot(root: &Path, slug: &str, version: &str) -> Result<Vec<PathBuf>> {
+    let diffs_dir = root.join("data").join("diffs");
+    let canon_root = match diffs_dir.canonicalize() {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut matches = Vec::new();
+    let mut pending = vec![canon_root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                if let Ok(cp) = path.canonicalize() {
+                    if cp.starts_with(&canon_root) {
+                        pending.push(cp);
+                    }
+                }
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                if let Ok(cp) = path.canonicalize() {
+                    if cp.starts_with(&canon_root) {
+                        if let Ok(file) = fs::File::open(&cp) {
+                            if let Ok(diff) =
+                                serde_json::from_reader::<_, VersionDiff>(std::io::BufReader::new(file))
+                            {
+                                let refs_from =
+                                    diff.effective_from_slug() == slug && diff.from_version == version;
+                                let refs_to = diff.app_slug == slug && diff.to_version == version;
+                                if refs_from || refs_to {
+                                    let md = cp.with_extension("md");
+                                    matches.push(cp);
+                                    if md.is_file()
+                                        && fs::symlink_metadata(&md)
+                                            .map(|m| !m.file_type().is_symlink())
+                                            .unwrap_or(false)
+                                    {
+                                        matches.push(md);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// Deletes all stored copies of one report identity (plus referencing diffs, raw captures, and
+/// superseded site generations/objects) using a write-ahead deletion journal written BEFORE any
+/// file is renamed so crashes at any point either roll back cleanly or finish purging on restart.
 pub(crate) fn delete_report_and_rebuild(
     root: &Path,
     slug: &str,
@@ -2643,7 +2859,7 @@ pub(crate) fn delete_report_and_rebuild(
     let _lock = acquire_publish_lock(root, Some(cancel))?;
     let root = root.canonicalize()?;
     // Finish any previously interrupted deletion cleanup before proceeding.
-    let _ = complete_pending_deletions_locked(&root);
+    complete_pending_deletions_locked(&root)?;
 
     let reports_dir = root.join("data").join("reports");
     match reports_dir.canonicalize() {
@@ -2661,6 +2877,9 @@ pub(crate) fn delete_report_and_rebuild(
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
             if kind.is_dir() && path.canonicalize()? == path {
                 pending.push(path);
             } else if kind.is_file()
@@ -2684,16 +2903,45 @@ pub(crate) fn delete_report_and_rebuild(
         bail!("Report deletion cancelled during shutdown");
     }
 
-    // Stage the removal so a failed site build can restore the original files.
+    // Also stage any orphaned diffs (`.json` + `.md`) referencing this deleted snapshot so its
+    // field samples and domains never remain in `data/diffs/`, `/api/state`, or `site/`.
+    let diff_matches = find_diffs_referencing_snapshot(&root, slug, version)?;
+    matches.extend(diff_matches);
+
     let site_dir = root.join("site");
     let index_path = site_dir.join("index.html");
     let previous_index = fs::read(&index_path).ok();
-    let mut staged = Vec::new();
+    let previous_index_sha = previous_index.as_deref().map(sha256_hex);
+
+    // Precompute backup paths and write the write-ahead deletion journal BEFORE renaming any file.
+    let staged_pairs: Vec<StagedFilePair> = matches
+        .into_iter()
+        .map(|original| {
+            let backup =
+                original.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+            StagedFilePair { original, backup }
+        })
+        .collect();
+    let journal_path = pending_delete_journal_path(&root);
+    let mut journal_entries: Vec<PendingDeleteEntry> = fs::read(&journal_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    journal_entries.push(PendingDeleteEntry {
+        slug: slug.to_string(),
+        version: version.to_string(),
+        stage: DeleteStage::Staged,
+        previous_index_sha: previous_index_sha.clone(),
+        staged_files: staged_pairs.clone(),
+        backups: Vec::new(),
+    });
+    atomic_write_file(&journal_path, serde_json::to_string(&journal_entries)?.as_bytes())?;
+
+    let mut renamed = Vec::new();
     let result = (|| -> Result<()> {
-        for path in matches {
-            let backup = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
-            fs::rename(&path, &backup)?;
-            staged.push((path, backup));
+        for pair in &staged_pairs {
+            fs::rename(&pair.original, &pair.backup)?;
+            renamed.push(pair.clone());
         }
         build_static_site_locked(
             &reports_dir,
@@ -2707,29 +2955,25 @@ pub(crate) fn delete_report_and_rebuild(
         // The final index rename can succeed before a durability flush reports an error.
         if fs::read(&index_path).ok() == previous_index || !verify_published_site(&site_dir) {
             let mut rollback = Ok(());
-            for (path, backup) in staged {
-                if let Err(restore_err) = fs::rename(&backup, &path) {
+            for pair in renamed {
+                if let Err(restore_err) = fs::rename(&pair.backup, &pair.original) {
                     rollback = Err(restore_err);
                 }
             }
-            rollback.with_context(|| format!("Report restore failed after deletion failed: {err:#}"))?;
+            if rollback.is_ok() {
+                let _ = fs::remove_file(&journal_path);
+            }
+            rollback
+                .with_context(|| format!("Report restore failed after deletion failed: {err:#}"))?;
             return Err(err);
         }
     }
 
-    // Persist deletion journal so crash recovery resumes backup, capture, and site artifact purge.
-    let journal_path = pending_delete_journal_path(&root);
-    let mut journal_entries: Vec<PendingDeleteEntry> = fs::read(&journal_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    journal_entries.push(PendingDeleteEntry {
-        slug: slug.to_string(),
-        version: version.to_string(),
-        backups: staged.into_iter().map(|(_, backup)| backup).collect(),
-    });
-    atomic_write_file(&journal_path, serde_json::to_string(&journal_entries)?.as_bytes())?;
-
+    // Promote journal entry to `Committed` and finish purging backups, captures, and site artifacts.
+    if let Some(last) = journal_entries.last_mut() {
+        last.stage = DeleteStage::Committed;
+    }
+    let _ = atomic_write_file(&journal_path, serde_json::to_string(&journal_entries)?.as_bytes());
     complete_pending_deletions_locked(&root)?;
     Ok(true)
 }

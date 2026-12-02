@@ -38,7 +38,7 @@ Options:
   --repo OWNER/REPO    GitHub repository slug (default: s66lem/glassbox)
   --version TAG        Release tag or "latest" (default: latest)
   --install-dir DIR    Binary install directory (default: ~/.local/bin)
-  --data-dir DIR       Glassbox data directory (sets GLASSBOX_HOME hint)
+  --data-dir DIR       Glassbox data directory (prints an export GLASSBOX_HOME hint; does not edit shell profiles)
   -h, --help           Show this help message
 EOF
 }

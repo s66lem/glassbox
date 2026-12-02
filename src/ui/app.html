@@ -1246,16 +1246,16 @@
 
     function requestToCurl(rec, shell = "sh") {
       const clean = (v) => String(v || "").replace(/[\r\n\0]/g, "");
-      const quote = shell === "pwsh"
-        ? (value) => "'" + clean(value).replace(/'/g, "''") + "'"
-        : (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
-      const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-goog-api-key|x-datadog-api-key|dd-api-key|x-token|x-[a-z0-9-]+-(?:token|key|secret)|api-key|apikey|access-token|refresh-token|client-secret|private-key|password|token|jwt|dsn)$/i;
+      const quoteSh = (value) => "'" + clean(value).replace(/'/g, "'\\''") + "'";
+      const quotePwsh = (value) => "'" + String(value || "").replace(/'/g, "''") + "'";
+      const quoteCurlCfg = (value) => '"' + clean(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+      const secretHeader = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-sentry-auth|x-access-token|x-amz-security-token|x-amz-signature|x-amz-credential|x-csrf-token|x-xsrf-token|x-github-token|x-gitlab-token|x-goog-api-key|x-datadog-api-key|dd-api-key|x-token|x-[a-z0-9-]+-(?:token|key|secret|signature)|api-key|apikey|access-token|refresh-token|client-secret|private-key|password|token|jwt|dsn)$/i;
       const secretValue = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/i;
       const urlUserinfoRe = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@?#]*:[^/\s@?#]+|[^/\s@:?#]+)@/i;
       const urlSecretParamRe = /([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sentry[-_]?(?:key|secret)|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential))=)[^&\s#]{4,}/gi;
       const bodySecretJsonRe = /"(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[_-]?key|access[_-]?key|private[_-]?key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|authorization|dsn)"\s*:\s*"[^"]{4,}"/i;
-      const bodySecretFormRe = /(?:^|[&\s])(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)=[^&\s]{4,}/i;
-      const bodySecretMultipartRe = /name="(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)"/i;
+      const bodySecretFormRe = /(?:^|[&\s])(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[_-]?key|access[_-]?key|private[_-]?key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)=[^&\s]{4,}/i;
+      const bodySecretMultipartRe = /name="(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[_-]?key|access[_-]?key|private[_-]?key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|jwt|token|dsn)"/i;
       const redactUrl = (u) => clean(u)
         .replace(new RegExp(urlUserinfoRe.source, "gi"), "$1<REDACTED>@")
         .replace(urlSecretParamRe, "$1<REDACTED>")
@@ -1278,38 +1278,54 @@
         const decodedStr = rec.decodedBody != null ? JSON.stringify(rec.decodedBody) : "";
         let rawStr = "";
         try { rawStr = atob(safeBody); } catch {}
+        const truncatedCompressedText = isCompressed
+          && rec.format === "text"
+          && (typeof rec.decodedBody?.rawText !== "string" || rec.requestBytes > rec.decodedBody.rawText.length || rec.decodedBody.rawText.length >= 1024);
         if (hasSecretText(decodedStr) || hasSecretText(rawStr)) {
           bodyOmitReason = "contains credentials";
-        } else if (rec.format === "binary" || (isCompressed && !decodedStr)) {
-          bodyOmitReason = "uninspected binary/compressed payload";
+        } else if (rec.format === "binary" || (isCompressed && !decodedStr) || truncatedCompressedText) {
+          bodyOmitReason = "uninspected or truncated binary/compressed payload";
         }
       }
-      const curlBin = shell === "pwsh" ? "curl.exe" : "curl";
-      const args = [`${curlBin} -q --globoff --proto ${quote("=http,https")}`, `--request ${quote(method)}`];
+      const headerEntries = [];
       for (const [name, value] of Object.entries(rec.headers || {})) {
         if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || framing.test(name) || /[\r\n\0]/.test(value)) continue;
-        const valStr = /^referer$/i.test(name) ? redactUrl(value) : String(value);
-        const isSecret = secretHeader.test(name) || secretValue.test(valStr) || urlUserinfoRe.test(valStr);
+        const valStr = redactUrl(value);
+        const isSecret = secretHeader.test(name) || secretValue.test(String(value));
         const header = isSecret ? `${name}: <REDACTED>` : valStr ? `${name}: ${valStr}` : `${name};`;
-        args.push(`--header ${quote(header)}`);
+        headerEntries.push(header);
       }
       const includeBody = Boolean(safeBody && !bodyOmitReason);
-      if (includeBody) {
-        args.push(shell === "pwsh" ? '--data-binary "@$tmp"' : "--data-binary @-");
-      }
-      args.push(`--url ${quote(safeUrl)}`);
-      const command = args.join(" ");
-      const shellNote = shell === "pwsh" ? "# PowerShell" : "# POSIX sh (bash/zsh)";
-      if (safeBody && bodyOmitReason) {
-        return `${shellNote} — request body omitted (${bodyOmitReason})\n${command}`;
-      }
-      if (includeBody) {
-        if (shell === "pwsh") {
-          return `${shellNote}\n$tmp = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(${quote(safeBody)})); ${command} } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }`;
+      if (shell === "pwsh") {
+        // Use a curl config file so captured headers/URLs containing `"` or trailing `\` never
+        // pass through Windows PowerShell 5.1 native-command argument quoting.
+        const cfgLines = [
+          `request = ${quoteCurlCfg(method)}`,
+          ...headerEntries.map((h) => `header = ${quoteCurlCfg(h)}`),
+          `url = ${quoteCurlCfg(safeUrl)}`,
+        ];
+        const note = safeBody && bodyOmitReason
+          ? `# PowerShell — request body omitted (${bodyOmitReason})\n`
+          : (!safeBody && rec.requestBytes > 0 ? `# PowerShell — request body unavailable in the capture\n` : `# PowerShell\n`);
+        if (includeBody) {
+          return `${note}$cfg = [IO.Path]::GetTempFileName(); $body = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllText($cfg, ${quotePwsh(cfgLines.join("\n") + "\n")}, [Text.UTF8Encoding]::new($false)); [IO.File]::WriteAllBytes($body, [Convert]::FromBase64String(${quotePwsh(safeBody)})); curl.exe -q --globoff --proto '=http,https' --config $cfg --data-binary "@$body" } finally { Remove-Item -LiteralPath $cfg,$body -Force -ErrorAction SilentlyContinue }`;
         }
-        return `${shellNote}\nprintf '%s' ${quote(safeBody)} | base64 -d | ${command}`;
+        return `${note}$cfg = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllText($cfg, ${quotePwsh(cfgLines.join("\n") + "\n")}, [Text.UTF8Encoding]::new($false)); curl.exe -q --globoff --proto '=http,https' --config $cfg } finally { Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue }`;
       }
-      return rec.requestBytes > 0 ? `${shellNote} — request body unavailable in the capture\n${command}` : command;
+      const args = ["curl -q --globoff --proto '=http,https'", `--request ${quoteSh(method)}`];
+      for (const header of headerEntries) {
+        args.push(`--header ${quoteSh(header)}`);
+      }
+      if (includeBody) args.push("--data-binary @-");
+      args.push(`--url ${quoteSh(safeUrl)}`);
+      const command = args.join(" ");
+      if (safeBody && bodyOmitReason) {
+        return `# POSIX sh (bash/zsh) — request body omitted (${bodyOmitReason})\n${command}`;
+      }
+      if (includeBody) {
+        return `# POSIX sh (bash/zsh)\nprintf '%s' ${quoteSh(safeBody)} | base64 -d | ${command}`;
+      }
+      return rec.requestBytes > 0 ? `# POSIX sh (bash/zsh) — request body unavailable in the capture\n${command}` : command;
     }
 
     function diffToMarkdown(d) {
