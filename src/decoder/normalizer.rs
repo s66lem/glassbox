@@ -249,11 +249,11 @@ fn sample_value(path: &str, raw: &str, value_type: &str) -> (String, f64, bool, 
     }
     let entropy = shannon_entropy(raw);
     let mut saw_credential = sensitive;
-    let sample = if let Some(preview) = credential_preview(raw) {
+    let sample = if sensitive {
+        redact_credential_scalar(raw)
+    } else if let Some(preview) = credential_preview(raw) {
         saw_credential = true;
         preview
-    } else if sensitive {
-        REDACTED.to_string()
     } else {
         truncate_sample(raw)
     };
@@ -496,7 +496,8 @@ fn known_token_re() -> &'static Regex {
 }
 
 /// Strict whole-value redaction for credential-named headers, query keys, and JSON fields.
-/// Never leaves surrounding secret material intact when a value also embeds a URL.
+/// Preserves safe scheme/prefix previews ONLY when the entire value is a single credential token,
+/// never leaving surrounding secret material intact when a value also embeds a URL.
 pub(crate) fn redact_credential_scalar(raw: &str) -> String {
     let trimmed = raw.trim();
     let mut parts = trimmed.split_whitespace();
@@ -508,6 +509,17 @@ pub(crate) fn redact_credential_scalar(raw: &str) -> String {
             return "Basic <redacted>".to_string();
         }
     }
+    if let Some(caps) = known_token_re().captures(trimmed) {
+        if let Some(whole) = caps.get(0) {
+            if whole.start() == 0 && whole.end() == trimmed.len() {
+                for i in 1..caps.len() {
+                    if let Some(m) = caps.get(i) {
+                        return format!("{}{REDACTED_SUFFIX}", m.as_str());
+                    }
+                }
+            }
+        }
+    }
     REDACTED.to_string()
 }
 
@@ -515,6 +527,7 @@ pub(crate) fn redact_unstructured_text(raw: &str) -> String {
     static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
     static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
     static JSON_KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    static GQL_ARG_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static FORM_KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
 
     let ure = USERINFO_RE.get_or_init(|| {
@@ -525,6 +538,9 @@ pub(crate) fn redact_unstructured_text(raw: &str) -> String {
     });
     let jre = JSON_KV_SECRET_RE.get_or_init(|| {
         Regex::new(r#"(?i)("(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|jwt|token|authorization|dsn|cookie)"\s*:\s*)"([^"]*)""#).unwrap()
+    });
+    let gre = GQL_ARG_SECRET_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(\b(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|jwt|token|authorization|dsn)\s*:\s*)"([^"]*)""#).unwrap()
     });
     let fre = FORM_KV_SECRET_RE.get_or_init(|| {
         Regex::new(r#"(?i)(\b(?:[a-z0-9_-]*[-_])?(?:password|passwd|secret|secret[-_]?key|access[-_]?key|private[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|jwt|token|dsn)=)([^\s&;,"']+)"#).unwrap()
@@ -539,6 +555,9 @@ pub(crate) fn redact_unstructured_text(raw: &str) -> String {
     }
     if jre.is_match(&s) {
         s = jre.replace_all(&s, r#"${1}"<redacted>""#).into_owned();
+    }
+    if gre.is_match(&s) {
+        s = gre.replace_all(&s, r#"${1}"<redacted>""#).into_owned();
     }
     if fre.is_match(&s) {
         s = fre.replace_all(&s, "${1}<redacted>").into_owned();
@@ -614,15 +633,21 @@ pub(crate) fn redact_query_value(v: &str) -> String {
             norm.push_str(&"=".repeat(4 - rem));
         }
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&norm) {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                let t = text.trim();
-                if (t.starts_with('{') && t.ends_with('}'))
-                    || (t.starts_with('[') && t.ends_with(']'))
-                {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(t) {
-                        let redacted = redact_json_value(&parsed, "query", 0);
-                        if let Ok(s) = serde_json::to_string(&redacted) {
-                            return s;
+            if !bytes.is_empty() {
+                let decomp = crate::decoder::decompress::decompress_payload(&bytes, None);
+                if !decomp.warnings.is_empty() {
+                    return REDACTED.to_string();
+                }
+                if let Ok(text) = std::str::from_utf8(&decomp.bytes) {
+                    let t = text.trim();
+                    if (t.starts_with('{') && t.ends_with('}'))
+                        || (t.starts_with('[') && t.ends_with(']'))
+                    {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                            let redacted = redact_json_value(&parsed, "query", 0);
+                            if let Ok(s) = serde_json::to_string(&redacted) {
+                                return s;
+                            }
                         }
                     }
                 }

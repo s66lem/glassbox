@@ -176,7 +176,7 @@ impl OptOutStatus {
             Self::Respected => "Opt-out respected",
             Self::PartiallyRespected => "Opt-out partially respected",
             Self::Ignored => "Opt-out ignored",
-            Self::NotApplicable => "Already offline",
+            Self::NotApplicable => "No telemetry to opt out of",
             Self::Inconclusive => "Opt-out inconclusive",
         }
     }

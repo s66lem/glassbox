@@ -114,6 +114,18 @@ pub fn evaluate_opt_out(
 
     let base_reqs = baseline.summary.total_requests;
     let opt_reqs = opt_out.summary.total_requests;
+    let base_tel_reqs: usize = baseline
+        .domains
+        .iter()
+        .filter(|d| d.category.is_telemetry_like())
+        .map(|d| d.requests)
+        .sum();
+    let opt_tel_reqs: usize = opt_out
+        .domains
+        .iter()
+        .filter(|d| d.category.is_telemetry_like())
+        .map(|d| d.requests)
+        .sum();
     let base_tel = base_tel_domains.len();
     let opt_tel = opt_tel_domains.len();
     let base_score = baseline.normal_summary.privacy_score;
@@ -127,39 +139,50 @@ pub fn evaluate_opt_out(
         || !baseline.tls_blocked_hosts.is_empty()
         || !opt_out.tls_blocked_hosts.is_empty();
 
-    let (status, summary) = if inconclusive {
+    let (status, status_label, summary) = if inconclusive {
         (
             OptOutStatus::Inconclusive,
+            OptOutStatus::Inconclusive.label().to_string(),
             "Could not conclusively verify opt-out behavior because baseline or opt-out capture was degraded, failed, TLS-blocked, or bypassed the proxy.".to_string(),
         )
     } else if base_tel == 0 {
-        let msg = if base_reqs == 0 {
-            "App already stayed offline in baseline capture; nothing to opt out of.".to_string()
+        if base_reqs == 0 {
+            (
+                OptOutStatus::NotApplicable,
+                "Already offline".to_string(),
+                "App already stayed offline in baseline capture; nothing to opt out of.".to_string(),
+            )
         } else {
-            "No telemetry domains detected in baseline capture; nothing to opt out of.".to_string()
-        };
-        (OptOutStatus::NotApplicable, msg)
+            (
+                OptOutStatus::NotApplicable,
+                "No telemetry to opt out of".to_string(),
+                "No telemetry domains detected in baseline capture; nothing to opt out of.".to_string(),
+            )
+        }
     } else if opt_tel == 0 {
         (
             OptOutStatus::Respected,
+            OptOutStatus::Respected.label().to_string(),
             format!(
-                "Opt-out respected: telemetry domains dropped {base_tel} -> 0 and requests changed {base_reqs} -> {opt_reqs}."
+                "Opt-out respected: telemetry domains dropped {base_tel} -> 0 and telemetry requests dropped {base_tel_reqs} -> 0."
             ),
         )
-    } else if opt_tel < base_tel || opt_reqs < base_reqs || !silenced_domains.is_empty() {
+    } else if opt_tel < base_tel || opt_tel_reqs < base_tel_reqs {
         (
             OptOutStatus::PartiallyRespected,
+            OptOutStatus::PartiallyRespected.label().to_string(),
             format!(
-                "Opt-out partially respected: telemetry domains changed {base_tel} -> {opt_tel} and requests changed {base_reqs} -> {opt_reqs} (still contacted: {}).",
+                "Opt-out partially respected: telemetry domains changed {base_tel} -> {opt_tel} and telemetry requests changed {base_tel_reqs} -> {opt_tel_reqs} (still contacted: {}).",
                 remaining_telemetry_domains.join(", ")
             ),
         )
     } else {
         (
             OptOutStatus::Ignored,
+            OptOutStatus::Ignored.label().to_string(),
             format!(
-                "Opt-out ignored: target still sent {opt_reqs} {} across {opt_tel} telemetry {} with standard opt-out variables enabled.",
-                plural(opt_reqs, "request", "requests"),
+                "Opt-out ignored: target still sent {opt_tel_reqs} telemetry {} across {opt_tel} telemetry {} with standard opt-out variables enabled.",
+                plural(opt_tel_reqs, "request", "requests"),
                 plural(opt_tel, "domain", "domains"),
             ),
         )
@@ -167,7 +190,7 @@ pub fn evaluate_opt_out(
 
     OptOutVerification {
         status,
-        status_label: status.label().to_string(),
+        status_label,
         summary,
         env_vars_applied,
         baseline_requests: base_reqs,

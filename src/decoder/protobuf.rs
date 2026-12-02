@@ -19,18 +19,17 @@ impl OtlpSignal {
         let Some(p) = path else {
             return Self::Unknown;
         };
-        let lower = p.to_ascii_lowercase();
-        if lower.contains("traceservice") || lower.ends_with("/v1/traces") || lower.contains("/traces")
+        let norm = p.trim_end_matches('/').to_ascii_lowercase();
+        if norm.ends_with("/v1/traces")
+            || norm == "/opentelemetry.proto.collector.trace.v1.traceservice/export"
         {
             Self::Traces
-        } else if lower.contains("metricsservice")
-            || lower.ends_with("/v1/metrics")
-            || lower.contains("/metrics")
+        } else if norm.ends_with("/v1/metrics")
+            || norm == "/opentelemetry.proto.collector.metrics.v1.metricsservice/export"
         {
             Self::Metrics
-        } else if lower.contains("logsservice")
-            || lower.ends_with("/v1/logs")
-            || lower.contains("/logs")
+        } else if norm.ends_with("/v1/logs")
+            || norm == "/opentelemetry.proto.collector.logs.v1.logsservice/export"
         {
             Self::Logs
         } else {

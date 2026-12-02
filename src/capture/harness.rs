@@ -874,6 +874,14 @@ pub async fn run_clean_room_capture_with_options(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "alpine:3.20".to_string());
 
+    // On Unix container mode, ensure UID 65532 inside the container can write to /work.
+    #[cfg(unix)]
+    if sandbox_mode != SandboxMode::Env {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o777))
+            .with_context(|| format!("Failed to chmod container work dir {}", work_dir.display()))?;
+    }
+
     // 1. Pre-install pinned npm package OUTSIDE the proxy in a clean env with --ignore-scripts.
     let mut resolved_command = version_spec.command.clone().unwrap_or_default();
     if let Some(ref pkg) = version_spec.npm_package {
@@ -1156,8 +1164,23 @@ pub async fn run_clean_room_capture_with_options(
         }
     };
 
-    // Re-check cancellation right before publication so a cancel during drain never commits.
-    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+    // Re-check cancellation right before publication and inside the blocking commit task so
+    // a cancel arriving during drain or commit scheduling never publishes a partial manifest.
+    let cancel_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()),
+    ));
+    let cancel_monitor = cancel_rx.clone().map(|mut rx| {
+        let flag = std::sync::Arc::clone(&cancel_atomic);
+        tokio::spawn(async move {
+            if rx.wait_for(|v| *v).await.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    });
+    if cancel_atomic.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Some(m) = cancel_monitor {
+            m.abort();
+        }
         let _ = fs::remove_file(&records_path).await;
         bail!("Capture cancelled");
     }
@@ -1199,11 +1222,25 @@ pub async fn run_clean_room_capture_with_options(
 
     let final_dir_for_commit = final_dir.clone();
     let manifest_for_commit = manifest.clone();
-    let manifest_path = tokio::task::spawn_blocking(move || {
+    let cancel_for_commit = std::sync::Arc::clone(&cancel_atomic);
+    let commit_res = tokio::task::spawn_blocking(move || {
+        if cancel_for_commit.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("Capture cancelled");
+        }
         commit_capture_manifest(&final_dir_for_commit, &manifest_for_commit)
     })
     .await
-    .context("Manifest commit task panicked")??;
+    .context("Manifest commit task panicked")?;
+    if let Some(m) = cancel_monitor {
+        m.abort();
+    }
+    let manifest_path = match commit_res {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&records_path).await;
+            return Err(e);
+        }
+    };
 
     Ok(CaptureRunResult {
         manifest,
@@ -1229,6 +1266,54 @@ async fn wait_flag_true(rx: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
+/// Drop guard ensuring daemon-managed Docker/Podman containers are force-removed even if the
+/// scenario future is aborted or cancelled before reaching its async teardown block.
+struct ContainerCleanupGuard {
+    mode: SandboxMode,
+    container_name: Option<String>,
+}
+
+impl ContainerCleanupGuard {
+    fn new(mode: SandboxMode, container_name: Option<String>) -> Self {
+        Self {
+            mode,
+            container_name,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.container_name = None;
+    }
+}
+
+impl Drop for ContainerCleanupGuard {
+    fn drop(&mut self) {
+        if self.mode == SandboxMode::Env {
+            return;
+        }
+        let Some(name) = self.container_name.take() else {
+            return;
+        };
+        if let Ok(mut child) = std::process::Command::new(self.mode.as_str())
+            .args(["rm", "-f", &name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 async fn force_remove_container(mode: SandboxMode, container_name: &str) {
     if mode == SandboxMode::Env {
         return;
@@ -1237,11 +1322,41 @@ async fn force_remove_container(mode: SandboxMode, container_name: &str) {
     rm.args(["rm", "-f", container_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(mut child) = rm.spawn() {
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        .stderr(Stdio::piped());
+    match rm.spawn() {
+        Ok(mut child) => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(status)) if status.success() => {}
+            Ok(Ok(status)) => {
+                // Exit code 1 with "No such container" is expected when `--rm` already removed it.
+                let code = status.code().unwrap_or(-1);
+                if code != 1 {
+                    eprintln!(
+                        "[sandbox] warning: `{} rm -f {container_name}` exited with status {code}",
+                        mode.as_str()
+                    );
+                }
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[sandbox] warning: failed waiting on `{} rm -f {container_name}`: {e}",
+                    mode.as_str()
+                );
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                eprintln!(
+                    "[sandbox] warning: `{} rm -f {container_name}` timed out after 5s",
+                    mode.as_str()
+                );
+            }
+        },
+        Err(e) => {
+            eprintln!(
+                "[sandbox] warning: failed to spawn `{} rm -f {container_name}`: {e}",
+                mode.as_str()
+            );
+        }
     }
 }
 
@@ -1323,6 +1438,7 @@ async fn run_scenario(
 
     let (mut child, mut containment) = ProcessContainment::spawn_contained(&mut cmd)
         .with_context(|| format!("Failed to spawn scenario command: {cmd_str}"))?;
+    let mut container_guard = ContainerCleanupGuard::new(ctx.sandbox_mode, container_name.clone());
 
     let root_pid = child.id();
     proxy.attributor.set_root_hint(RootProcessHint {
@@ -1425,6 +1541,7 @@ async fn run_scenario(
     if let Some(ref cname) = container_name {
         force_remove_container(ctx.sandbox_mode, cname).await;
     }
+    container_guard.disarm();
 
     if cancelled {
         bail!("Capture cancelled");

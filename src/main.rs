@@ -649,16 +649,22 @@ fn validate_package_spec(kind: &str, raw: &str) -> Result<String> {
             } else {
                 (trimmed, None)
             };
-            let valid_name = !pkg_name.is_empty()
-                && pkg_name.split('/').count() <= 2
-                && pkg_name.split('/').all(|seg| {
-                    let seg = seg.strip_prefix('@').unwrap_or(seg);
-                    !seg.is_empty()
-                        && !seg.starts_with('.')
-                        && seg
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
-                });
+            let valid_seg = |seg: &str| {
+                !seg.is_empty()
+                    && !seg.starts_with('.')
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+            };
+            // Strictly allow either `@scope/pkg` (scoped) or `pkg` (unscoped) — never GitHub `owner/repo` shorthand.
+            let valid_name = if let Some(scoped) = pkg_name.strip_prefix('@') {
+                match scoped.split_once('/') {
+                    Some((scope, name)) => !name.contains('/') && valid_seg(scope) && valid_seg(name),
+                    None => false,
+                }
+            } else {
+                !pkg_name.contains('/') && !pkg_name.contains('@') && valid_seg(pkg_name)
+            };
             let valid_ver = ver_opt.is_none_or(|v| {
                 !v.is_empty()
                     && v.bytes().all(|b| {
@@ -768,6 +774,16 @@ fn resolve_export_records(
         }
         _ => bail!("Expected `<manifest.json|records.jsonl>` or `<app-slug> <version>`"),
     }
+}
+
+fn spawn_ctrl_c_cancel_listener() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(true);
+        }
+    });
+    rx
 }
 
 fn spawn_interactive_stop_listener() -> tokio::sync::watch::Receiver<bool> {
@@ -944,11 +960,11 @@ async fn main() -> Result<()> {
                 profile.name,
                 version_label(&profile.versions[0].version)
             );
-            let stop_rx = if interactive {
+            let (cancel_rx, stop_rx) = if interactive {
                 println!("  Interactive recording active. Use the app, then press Enter (or Ctrl+C) to stop and analyze.");
-                Some(spawn_interactive_stop_listener())
+                (None, Some(spawn_interactive_stop_listener()))
             } else {
-                None
+                (Some(spawn_ctrl_c_cancel_listener()), None)
             };
             let cap = run_clean_room_capture_with_options(
                 &profile,
@@ -956,7 +972,7 @@ async fn main() -> Result<()> {
                 &captures_dir,
                 CaptureOptions {
                     on_record: None,
-                    cancel_rx: None,
+                    cancel_rx: cancel_rx.clone(),
                     stop_rx,
                     sandbox_mode,
                     sandbox_image: sandbox_image.clone(),
@@ -984,7 +1000,7 @@ async fn main() -> Result<()> {
                             opt_temp.path(),
                             CaptureOptions {
                                 on_record: None,
-                                cancel_rx: None,
+                                cancel_rx: cancel_rx.clone(),
                                 stop_rx: None,
                                 sandbox_mode,
                                 sandbox_image,

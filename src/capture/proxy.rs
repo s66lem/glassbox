@@ -722,7 +722,8 @@ pub(crate) fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
+            a == 0 // 0.0.0.0/8 ("this network", routes to loopback on Linux)
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -734,12 +735,16 @@ pub(crate) fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_private_or_metadata_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
+            let is_v4_compat = seg[0..6].iter().all(|&s| s == 0);
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || is_nat64
+                || is_v4_compat
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
         }
     }
 }
@@ -964,9 +969,14 @@ impl WsClientInspector {
                     let fin = (b0 & 0x80) != 0;
                     let opcode = b0 & 0x0f;
                     let masked = (b1 & 0x80) != 0;
+                    // RFC 6455 §5.1: every client-to-server WebSocket frame must be masked.
+                    if !masked {
+                        self.corrupted = true;
+                        return;
+                    }
                     let len7 = b1 & 0x7f;
                     let is_control = (opcode & 0x08) != 0;
-                    if is_control && (!fin || len7 >= 126) {
+                    if is_control && (!fin || len7 >= 126 || !matches!(opcode, 8..=10)) {
                         self.corrupted = true;
                         return;
                     }
@@ -1104,19 +1114,20 @@ impl WsClientInspector {
 
         let mut headers = BTreeMap::new();
         let (opcode_label, content_type) = if opcode == 1 {
-            if let Ok(text) = std::str::from_utf8(&payload) {
-                let trimmed = text.trim();
-                let ct = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-                {
-                    "application/json"
-                } else {
-                    "text/plain; charset=utf-8"
-                };
-                ("text", ct)
+            // RFC 6455 §5.6: text frames must contain valid UTF-8; abort inspection if invalid.
+            let Ok(text) = std::str::from_utf8(&payload) else {
+                self.corrupted = true;
+                return;
+            };
+            let trimmed = text.trim();
+            let ct = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                "application/json"
             } else {
-                ("binary", "application/octet-stream")
-            }
+                "text/plain; charset=utf-8"
+            };
+            ("text", ct)
         } else {
             ("binary", "application/octet-stream")
         };
@@ -1973,6 +1984,7 @@ async fn forward_and_capture(
                     let headers = response.headers_mut();
                     headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
                     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+                    headers.remove(HeaderName::from_static("sec-websocket-extensions"));
                     return response;
                 }
                 if let Some(rec) = guard.record_mut() {

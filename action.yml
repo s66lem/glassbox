@@ -214,9 +214,9 @@ runs:
       run: |
         set -euo pipefail
         PYTHON_BIN=""
-        if command -v python3 >/dev/null 2>&1; then
+        if python3 -c "" >/dev/null 2>&1; then
           PYTHON_BIN="python3"
-        elif command -v python >/dev/null 2>&1; then
+        elif python -c "" >/dev/null 2>&1; then
           PYTHON_BIN="python"
         else
           echo "Python 3 is required to parse arguments and format step summaries." >&2
@@ -252,7 +252,10 @@ runs:
 
         if [ -n "${GB_COMMAND}" ]; then
           "${PYTHON_BIN}" -c 'import os, shlex, sys; sys.stdout.buffer.write(b"\0".join(p.encode("utf-8") for p in shlex.split(os.environ["GB_COMMAND"])) + b"\0")' > "${CMD_FILE}"
-          mapfile -d '' CMD_PARTS < "${CMD_FILE}"
+          CMD_PARTS=()
+          while IFS= read -r -d '' part; do
+            CMD_PARTS+=("${part}")
+          done < "${CMD_FILE}"
           ARGS+=(-- "${CMD_PARTS[@]}")
         fi
 
@@ -271,7 +274,10 @@ runs:
             fh.write(f"{key}<<{delim}\n{val}\n{delim}\n")
 
         def md_cell(s):
-            return str(s or "").replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+            out = str(s or "")
+            for ch in ("\\", "|", "<", ">", "[", "]", "`"):
+                out = out.replace(ch, "\\" + ch)
+            return out.replace("\r", " ").replace("\n", " ")
 
         score_val, grade_val, health_val = "", "—", "unknown"
         report = None

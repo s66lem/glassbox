@@ -448,6 +448,17 @@ pub fn decode_request_body_for_path(
                     decode_warnings: warnings,
                 };
             }
+            if is_declared_json {
+                warnings.push(format!("Declared {media_type} payload failed JSON decoding."));
+                return DecodedPayload {
+                    encodings,
+                    format: PayloadFormat::Binary,
+                    raw_bytes: raw_body.len(),
+                    decoded_bytes: buffer.len(),
+                    structured: None,
+                    decode_warnings: warnings,
+                };
+            }
         }
 
         if let Some(lines) = try_parse_json_lines(text) {

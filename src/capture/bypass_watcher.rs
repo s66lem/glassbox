@@ -596,7 +596,9 @@ fn hash_str_token(s: &str) -> u64 {
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
+
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -604,18 +606,33 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout concurrently on a helper thread so large ps/lsof output never fills the pipe.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let exited = loop {
         if let Ok(Some(_)) = child.try_wait() {
-            let out = child.wait_with_output().ok()?;
-            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            break true;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            break false;
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    let bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if exited {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        None
     }
 }
 
@@ -697,19 +714,32 @@ fn scan_bypassed_sockets(tree: &mut TrackedTree, proxy_port: u16) -> Vec<ProxyBy
         return Vec::new();
     };
 
-    let mut out = Vec::new();
+    let mut listening_ports: HashSet<(u32, u16)> = HashSet::new();
+    let mut candidates: Vec<(u32, Option<String>, String, u16, IpAddr, u16)> = Vec::new();
     let mut cur_pid: Option<u32> = None;
     let mut cur_cmd: Option<String> = None;
     let mut cur_proto: Option<String> = None;
     let mut cur_name: Option<String> = None;
     let mut cur_state: Option<String> = None;
 
+    let parse_host_port = |endpoint: &str| -> Option<(Option<IpAddr>, u16)> {
+        let (addr_str, port_str) = if let Some(rest) = endpoint.strip_prefix('[') {
+            rest.split_once("]:")?
+        } else {
+            endpoint.rsplit_once(':')?
+        };
+        let port = port_str.parse::<u16>().ok()?;
+        let ip = addr_str.parse::<IpAddr>().ok();
+        Some((ip, port))
+    };
+
     let flush = |pid_opt: Option<u32>,
                  cmd_opt: &Option<String>,
                  proto_opt: &mut Option<String>,
                  name_opt: &mut Option<String>,
                  state_opt: &mut Option<String>,
-                 out: &mut Vec<ProxyBypassEndpoint>| {
+                 listening_ports: &mut HashSet<(u32, u16)>,
+                 candidates: &mut Vec<(u32, Option<String>, String, u16, IpAddr, u16)>| {
         let (Some(pid), Some(proto), Some(name)) = (pid_opt, proto_opt.take(), name_opt.take())
         else {
             state_opt.take();
@@ -717,36 +747,20 @@ fn scan_bypassed_sockets(tree: &mut TrackedTree, proxy_port: u16) -> Vec<ProxyBy
         };
         let state = state_opt.take().unwrap_or_default();
         if state.eq_ignore_ascii_case("LISTEN") {
+            if let Some((_, lport)) = parse_host_port(&name) {
+                listening_ports.insert((pid, lport));
+            }
             return;
         }
-        let Some((_, remote)) = name.split_once("->") else {
+        let Some((local, remote)) = name.split_once("->") else {
             return;
         };
-        let (addr_str, port_str) = if let Some(rest) = remote.strip_prefix('[') {
-            let Some((h, p)) = rest.split_once("]:") else {
-                return;
-            };
-            (h, p)
-        } else {
-            let Some((h, p)) = remote.rsplit_once(':') else {
-                return;
-            };
-            (h, p)
-        };
-        let Ok(ip) = addr_str.parse::<IpAddr>() else {
-            return;
-        };
-        let Ok(port) = port_str.parse::<u16>() else {
+        let local_port = parse_host_port(local).map(|(_, p)| p).unwrap_or(0);
+        let Some((Some(ip), port)) = parse_host_port(remote) else {
             return;
         };
         if is_bypass_destination(ip, port, &proto, proxy_port) {
-            out.push(ProxyBypassEndpoint {
-                protocol: proto,
-                remote_addr: format_ip(ip),
-                remote_port: port,
-                process_name: cmd_opt.clone(),
-                pid: Some(pid),
-            });
+            candidates.push((pid, cmd_opt.clone(), proto, local_port, ip, port));
         }
     };
 
@@ -756,7 +770,15 @@ fn scan_bypassed_sockets(tree: &mut TrackedTree, proxy_port: u16) -> Vec<ProxyBy
         };
         match tag {
             "p" => {
-                flush(cur_pid, &cur_cmd, &mut cur_proto, &mut cur_name, &mut cur_state, &mut out);
+                flush(
+                    cur_pid,
+                    &cur_cmd,
+                    &mut cur_proto,
+                    &mut cur_name,
+                    &mut cur_state,
+                    &mut listening_ports,
+                    &mut candidates,
+                );
                 cur_pid = val.parse::<u32>().ok();
                 cur_cmd = None;
             }
@@ -764,7 +786,15 @@ fn scan_bypassed_sockets(tree: &mut TrackedTree, proxy_port: u16) -> Vec<ProxyBy
                 cur_cmd = Some(val.to_string());
             }
             "P" => {
-                flush(cur_pid, &cur_cmd, &mut cur_proto, &mut cur_name, &mut cur_state, &mut out);
+                flush(
+                    cur_pid,
+                    &cur_cmd,
+                    &mut cur_proto,
+                    &mut cur_name,
+                    &mut cur_state,
+                    &mut listening_ports,
+                    &mut candidates,
+                );
                 let p = val.to_ascii_lowercase();
                 if p == "tcp" || p == "udp" {
                     cur_proto = Some(p);
@@ -781,6 +811,28 @@ fn scan_bypassed_sockets(tree: &mut TrackedTree, proxy_port: u16) -> Vec<ProxyBy
             _ => {}
         }
     }
-    flush(cur_pid, &cur_cmd, &mut cur_proto, &mut cur_name, &mut cur_state, &mut out);
+    flush(
+        cur_pid,
+        &cur_cmd,
+        &mut cur_proto,
+        &mut cur_name,
+        &mut cur_state,
+        &mut listening_ports,
+        &mut candidates,
+    );
+
+    let mut out = Vec::new();
+    for (pid, cmd, proto, local_port, ip, port) in candidates {
+        if proto == "tcp" && listening_ports.contains(&(pid, local_port)) {
+            continue;
+        }
+        out.push(ProxyBypassEndpoint {
+            protocol: proto,
+            remote_addr: format_ip(ip),
+            remote_port: port,
+            process_name: cmd,
+            pid: Some(pid),
+        });
+    }
     out
 }

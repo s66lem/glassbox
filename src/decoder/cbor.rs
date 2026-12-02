@@ -237,17 +237,20 @@ impl<'a> CborCursor<'a> {
 }
 
 fn insert_preserving_collision(map: &mut Map<String, Value>, key: String, val: Value) {
-    match map.get_mut(&key) {
-        None => {
-            map.insert(key, val);
+    if !map.contains_key(&key) {
+        map.insert(key, val);
+        return;
+    }
+    // Avoid flattening an existing array value into a collision list: disambiguate colliding
+    // CBOR keys (e.g. int 1 vs string "1") with a deterministic `#N` suffix.
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{key}#{idx}");
+        if !map.contains_key(&candidate) {
+            map.insert(candidate, val);
+            return;
         }
-        Some(Value::Array(arr)) => {
-            arr.push(val);
-        }
-        Some(existing) => {
-            let prev = existing.take();
-            *existing = Value::Array(vec![prev, val]);
-        }
+        idx += 1;
     }
 }
 

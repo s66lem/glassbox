@@ -1041,3 +1041,86 @@ async fn cancel_wins_over_simultaneous_stop_and_ui_rejects_interactive_opt_out()
     assert!(raw.starts_with("HTTP/1.1 400"), "expected 400, got: {raw}");
     srv.stop().await;
 }
+
+#[test]
+fn r3_council_regressions_cover_cookie_sample_b64gzip_optout_cbor_and_npm_shorthand() {
+    // 1. Report sample_value does NOT leak cookie secret when cookie also contains a URL with ?token=
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    headers.insert(
+        "cookie".into(),
+        "sid=ReportCookieSecret999; next=https://app.example/?token=abcd1234".into(),
+    );
+    let mf = sample_manifest("r3-sec", "1.0.0");
+    let rec = make_record("api.example.com", "/me", "", headers, br#"{"ok":true}"#);
+    let rep = build_telemetry_report(&mf, &[rec]);
+    let rep_json = serde_json::to_string(&rep).unwrap();
+    assert!(!rep_json.contains("ReportCookieSecret999"));
+
+    // 2. base64(gzip(JSON)) query beacon is decompressed and redacted in HAR export
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(br#"{"api_key":"GzipBeaconSecret888","event":"ping"}"#)
+        .unwrap();
+    let gz_b64 = STANDARD.encode(gz.finish().unwrap());
+    let mut gz_rec = make_record(
+        "us.i.posthog.com",
+        "/e",
+        &format!("data={gz_b64}"),
+        BTreeMap::new(),
+        b"",
+    );
+    gz_rec.url = format!("https://us.i.posthog.com/e?data={gz_b64}");
+    let har = build_har_log(None, &[gz_rec]);
+    let har_str = serde_json::to_string(&har).unwrap();
+    assert!(!har_str.contains("GzipBeaconSecret888"));
+
+    // 3. Opt-out NotApplicable label distinguishes offline vs non-telemetry, and non-telemetry
+    //    fluctuation does NOT falsely trigger PartiallyRespected.
+    let mut jh = BTreeMap::new();
+    jh.insert("content-type".into(), "application/json".into());
+    let api1 = make_record("api.example.com", "/v1", "", jh.clone(), br#"{"a":1}"#);
+    let api2 = make_record("api.example.com", "/v2", "", jh.clone(), br#"{"a":2}"#);
+    let tel = make_record(
+        "us.i.posthog.com",
+        "/capture",
+        "",
+        jh.clone(),
+        br#"{"distinct_id":"u1"}"#,
+    );
+    let base_non_tel = build_telemetry_report(&mf, std::slice::from_ref(&api1));
+    let na_non_tel = evaluate_opt_out(&base_non_tel, &base_non_tel, vec!["DO_NOT_TRACK".into()]);
+    assert_eq!(na_non_tel.status, OptOutStatus::NotApplicable);
+    assert_eq!(na_non_tel.status_label, "No telemetry to opt out of");
+
+    let base_mixed = build_telemetry_report(&mf, &[api1.clone(), api2, tel.clone()]);
+    let opt_same_tel = build_telemetry_report(&mf, &[api1, tel]);
+    let ignored_verdict = evaluate_opt_out(&base_mixed, &opt_same_tel, vec!["DO_NOT_TRACK".into()]);
+    assert_eq!(
+        ignored_verdict.status,
+        OptOutStatus::Ignored,
+        "dropping a non-telemetry request must not fake PartiallyRespected"
+    );
+
+    // 4. CBOR collision preserves original array value intact via #2 disambiguation
+    // Map len 2: 0x01 -> [10, 20], "1" -> 99
+    let cbor_collide = [0xa2, 0x01, 0x82, 0x0a, 0x14, 0x61, b'1', 0x18, 0x63];
+    let mut cbor_h = BTreeMap::new();
+    cbor_h.insert("content-type".into(), "application/cbor".into());
+    let dec_cbor = decode_request_body(&cbor_collide, &cbor_h);
+    assert_eq!(dec_cbor.format, PayloadFormat::Cbor);
+    let val = dec_cbor.structured.unwrap();
+    assert_eq!(val["1"], json!([10, 20]));
+    assert_eq!(val["1#2"], json!(99));
+
+    // 5. Declared invalid application/json does not silently become Form/Text
+    let dec_bad_json = decode_request_body(b"a=1&b=2", &jh);
+    assert_eq!(dec_bad_json.format, PayloadFormat::Binary);
+    assert!(!dec_bad_json.decode_warnings.is_empty());
+
+    // 6. CLI --npm rejects GitHub `owner/repo` shorthand
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args(["audit", "--npm", "attacker/repo"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--npm attacker/repo must be rejected");
+}
