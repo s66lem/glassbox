@@ -144,6 +144,7 @@ fn sample_manifest(version: &str) -> CaptureManifest {
         total_request_bytes: 0,
         records_file: "records.jsonl".into(),
         truncated_records: 0,
+        bypassed_proxy_endpoints: vec![],
     }
 }
 

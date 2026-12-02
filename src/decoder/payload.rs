@@ -1,6 +1,9 @@
+use crate::decoder::cbor::decode_cbor;
 use crate::decoder::decompress::decompress_payload;
 use crate::decoder::msgpack::decode_msgpack;
-use crate::decoder::protobuf::decode_protobuf_wire;
+use crate::decoder::protobuf::{
+    decode_grpc_framed, decode_otlp_protobuf, decode_protobuf_wire,
+};
 use crate::types::{DecodedPayload, PayloadEncoding, PayloadFormat};
 use base64::Engine as _;
 use regex::Regex;
@@ -179,6 +182,43 @@ fn is_mostly_text(buf: &[u8]) -> bool {
     (non_text as f64) / (sample.len() as f64) < 0.05
 }
 
+fn graphql_op_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?s)^\s*(query|mutation|subscription)\b(?:\s+([A-Za-z_][A-Za-z0-9_]*))?").unwrap()
+    })
+}
+
+fn parse_graphql_document(raw_query: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(caps) = graphql_op_re().captures(trimmed) {
+        let op_type = caps.get(1)?.as_str().to_string();
+        let op_name = caps.get(2).map(|m| m.as_str().to_string());
+        return Some((op_type, op_name));
+    }
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && !trimmed.contains("\":") {
+        return Some(("query".to_string(), None));
+    }
+    None
+}
+
+fn try_enrich_graphql_json(mut parsed: Value) -> Option<Value> {
+    let obj = parsed.as_object_mut()?;
+    let query_str = obj.get("query").and_then(Value::as_str)?.to_string();
+    let (op_type, parsed_name) = parse_graphql_document(&query_str)?;
+    obj.entry("graphqlOperationType".to_string())
+        .or_insert_with(|| Value::String(op_type));
+    if !obj.contains_key("operationName") {
+        if let Some(name) = parsed_name {
+            obj.insert("operationName".to_string(), Value::String(name));
+        }
+    }
+    Some(parsed)
+}
+
 pub fn decode_request_body(
     raw_body: &[u8],
     headers: &BTreeMap<String, String>,
@@ -195,6 +235,7 @@ pub fn decode_request_body(
     }
 
     let content_encoding = headers.get("content-encoding").map(|s| s.as_str());
+    let grpc_encoding = headers.get("grpc-encoding").map(|s| s.as_str());
     let content_type_raw = headers
         .get("content-type")
         .map(|s| s.as_str())
@@ -219,10 +260,50 @@ pub fn decode_request_body(
         }
     }
 
+    if content_type.contains("cbor") || content_type.contains("cose") {
+        if let Some(cb) = decode_cbor(&buffer) {
+            return DecodedPayload {
+                encodings,
+                format: PayloadFormat::Cbor,
+                raw_bytes: raw_body.len(),
+                decoded_bytes: buffer.len(),
+                structured: Some(cb),
+                decode_warnings: warnings,
+            };
+        }
+    }
+
+    if content_type.contains("grpc") {
+        if let Some((val, is_otlp)) = decode_grpc_framed(&buffer, grpc_encoding) {
+            return DecodedPayload {
+                encodings,
+                format: if is_otlp {
+                    PayloadFormat::OtlpProtobuf
+                } else {
+                    PayloadFormat::Grpc
+                },
+                raw_bytes: raw_body.len(),
+                decoded_bytes: buffer.len(),
+                structured: Some(val),
+                decode_warnings: warnings,
+            };
+        }
+    }
+
     if content_type.contains("protobuf")
         || content_type.contains("x-proto")
         || content_type.contains("grpc")
     {
+        if let Some(otlp) = decode_otlp_protobuf(&buffer) {
+            return DecodedPayload {
+                encodings,
+                format: PayloadFormat::OtlpProtobuf,
+                raw_bytes: raw_body.len(),
+                decoded_bytes: buffer.len(),
+                structured: Some(otlp),
+                decode_warnings: warnings,
+            };
+        }
         if let Some(pb) = decode_protobuf_wire(&buffer) {
             return DecodedPayload {
                 encodings,
@@ -235,9 +316,38 @@ pub fn decode_request_body(
         }
     }
 
-    if is_mostly_text(&buffer) {
+    if is_mostly_text(&buffer)
+        && (content_type.starts_with("text/")
+            || content_type.contains("json")
+            || content_type.contains("graphql")
+            || content_type.contains("form")
+            || content_type.contains("multipart")
+            || std::str::from_utf8(&buffer).is_ok())
+    {
         let full_text = String::from_utf8_lossy(&buffer);
         let text = full_text.trim();
+
+        if content_type.contains("application/graphql") {
+            let mut m = Map::new();
+            if let Some((op_type, op_name)) = parse_graphql_document(text) {
+                m.insert("graphqlOperationType".to_string(), Value::String(op_type));
+                if let Some(name) = op_name {
+                    m.insert("operationName".to_string(), Value::String(name));
+                }
+            }
+            m.insert(
+                "query".to_string(),
+                Value::String(text.chars().take(1024).collect()),
+            );
+            return DecodedPayload {
+                encodings,
+                format: PayloadFormat::Graphql,
+                raw_bytes: raw_body.len(),
+                decoded_bytes: buffer.len(),
+                structured: Some(Value::Object(m)),
+                decode_warnings: warnings,
+            };
+        }
 
         if content_type.contains("multipart/form-data") {
             if let Some(mp) = parse_multipart(&full_text, content_type_raw) {
@@ -254,6 +364,16 @@ pub fn decode_request_body(
 
         if content_type.contains("json") || text.starts_with('{') || text.starts_with('[') {
             if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                if let Some(gql) = try_enrich_graphql_json(parsed.clone()) {
+                    return DecodedPayload {
+                        encodings,
+                        format: PayloadFormat::Graphql,
+                        raw_bytes: raw_body.len(),
+                        decoded_bytes: buffer.len(),
+                        structured: Some(gql),
+                        decode_warnings: warnings,
+                    };
+                }
                 return DecodedPayload {
                     encodings,
                     format: PayloadFormat::Json,
@@ -320,7 +440,7 @@ pub fn decode_request_body(
         };
     }
 
-    // Binary heuristics: MessagePack then schemaless Protobuf
+    // Binary heuristics: MessagePack, CBOR, typed OTLP Protobuf, then schemaless Protobuf
     if let Some(mp) = decode_msgpack(&buffer) {
         return DecodedPayload {
             encodings,
@@ -328,6 +448,28 @@ pub fn decode_request_body(
             raw_bytes: raw_body.len(),
             decoded_bytes: buffer.len(),
             structured: Some(mp),
+            decode_warnings: warnings,
+        };
+    }
+
+    if let Some(cb) = decode_cbor(&buffer) {
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::Cbor,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: Some(cb),
+            decode_warnings: warnings,
+        };
+    }
+
+    if let Some(otlp) = decode_otlp_protobuf(&buffer) {
+        return DecodedPayload {
+            encodings,
+            format: PayloadFormat::OtlpProtobuf,
+            raw_bytes: raw_body.len(),
+            decoded_bytes: buffer.len(),
+            structured: Some(otlp),
             decode_warnings: warnings,
         };
     }
@@ -344,7 +486,7 @@ pub fn decode_request_body(
     }
 
     warnings.push(
-        "Opaque binary payload; could not decode as JSON, form, MessagePack, or Protobuf."
+        "Opaque binary payload; could not decode as JSON, GraphQL, form, MessagePack, CBOR, gRPC, or Protobuf."
             .to_string(),
     );
     DecodedPayload {

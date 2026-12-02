@@ -1,20 +1,24 @@
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
-use glassbox::capture::harness::{run_clean_room_capture, safe_path_segment};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use glassbox::capture::harness::{
+    run_clean_room_capture, run_clean_room_capture_with_options, safe_path_segment, CaptureOptions,
+};
 use glassbox::classifier::disclosure::{build_telemetry_report, enforce_min_score};
 use glassbox::diff::engine::diff_telemetry_reports;
+use glassbox::har::write_har;
+use glassbox::opt_out::{build_opt_out_env, evaluate_opt_out, parse_env_assignment};
 use glassbox::policy::{evaluate_policy, load_policy, PrivacyPolicy};
 use glassbox::sarif::write_sarif;
 use glassbox::site::{
     build_static_site, load_deduplicated_reports_lenient, publish_diff, publish_report,
     resume_pending_deletions,
 };
-use glassbox::version_label;
 use glassbox::types::{
-    CaptureManifest, CaptureRecord, DiffVerdict, RunHealth, TargetKind, TargetProfile,
+    CaptureManifest, CaptureRecord, DiffVerdict, RunHealth, SandboxMode, TargetKind, TargetProfile,
     TargetScenarioSpec, TargetVersionSpec, TelemetryReport,
 };
 use glassbox::ui::{open_in_browser, start_ui_server};
+use glassbox::version_label;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -199,6 +203,76 @@ impl ReportOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliSandboxMode {
+    Env,
+    Docker,
+    Podman,
+}
+
+impl From<CliSandboxMode> for SandboxMode {
+    fn from(m: CliSandboxMode) -> Self {
+        match m {
+            CliSandboxMode::Env => SandboxMode::Env,
+            CliSandboxMode::Docker => SandboxMode::Docker,
+            CliSandboxMode::Podman => SandboxMode::Podman,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ExportFormat {
+    Har,
+}
+
+#[derive(Args)]
+struct AuditArgs {
+    /// Display name for the audited app (defaults to executable or package name)
+    #[arg(long)]
+    name: Option<String>,
+    /// Version label for this snapshot (defaults to "local")
+    #[arg(long, default_value = "local")]
+    ver: String,
+    /// Inject Chromium/Electron proxy + SPKI certificate pin flags
+    #[arg(long)]
+    electron: bool,
+    /// Hold a GUI/Electron app open for this many milliseconds, then terminate cleanly
+    #[arg(long)]
+    hold_ms: Option<u64>,
+    /// Interactive recording mode: keep capturing until you press Enter (or Ctrl+C), then analyze
+    #[arg(long)]
+    interactive: bool,
+    /// Automatically re-run with standard telemetry opt-out variables (DO_NOT_TRACK=1, etc.) to verify if opt-outs work
+    #[arg(long)]
+    verify_opt_out: bool,
+    /// Extra KEY=VALUE opt-out environment variable(s) to apply during --verify-opt-out
+    #[arg(long = "opt-out-env", value_name = "KEY=VAL")]
+    opt_out_env: Vec<String>,
+    /// Isolation backend: env (default clean-room) or docker/podman OS container
+    #[arg(long, value_enum, default_value_t = CliSandboxMode::Env)]
+    sandbox: CliSandboxMode,
+    /// Container image for --sandbox docker|podman (default: alpine:3.20)
+    #[arg(long, value_name = "IMAGE")]
+    sandbox_image: Option<String>,
+    /// Install and audit an npm package in an isolated sandbox (with --ignore-scripts)
+    #[arg(long, value_name = "PKG", conflicts_with_all = ["uvx", "cargo"])]
+    npm: Option<String>,
+    /// Audit a Python CLI tool via uvx inside the clean-room sandbox
+    #[arg(long, value_name = "PKG", conflicts_with_all = ["npm", "cargo"])]
+    uvx: Option<String>,
+    /// Audit a Cargo subcommand/binary via `cargo` inside the clean-room sandbox
+    #[arg(long, value_name = "CRATE", conflicts_with_all = ["npm", "uvx"])]
+    cargo: Option<String>,
+    /// Export redacted captured traffic as HAR 1.2 JSON
+    #[arg(long, value_name = "OUT")]
+    har: Option<PathBuf>,
+    #[command(flatten)]
+    report_options: ReportOptions,
+    /// Command and arguments to run inside the clean-room sandbox (pass after `--`; or extra args for --npm/--uvx/--cargo)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    cmd: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Launch the interactive Glassbox local GUI (Plain + Technical views, 1-click audits, live diffs)
@@ -210,25 +284,19 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
-    /// One-command clean-room privacy X-Ray of any local CLI or Electron/desktop app
-    Audit {
-        /// Display name for the audited app (defaults to executable name)
-        #[arg(long)]
-        name: Option<String>,
-        /// Version label for this snapshot (defaults to "local")
-        #[arg(long, default_value = "local")]
-        ver: String,
-        /// Inject Chromium/Electron proxy + SPKI certificate pin flags
-        #[arg(long)]
-        electron: bool,
-        /// Hold a GUI/Electron app open for this many milliseconds, then terminate cleanly
-        #[arg(long)]
-        hold_ms: Option<u64>,
-        #[command(flatten)]
-        report_options: ReportOptions,
-        /// Command and arguments to run inside the clean-room sandbox (pass after `--`)
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        cmd: Vec<String>,
+    /// One-command clean-room privacy X-Ray of any local CLI, Electron/desktop app, or package
+    Audit(Box<AuditArgs>),
+    /// Export captured traffic as a redacted HAR 1.2 file (`<manifest.json|records.jsonl>` or `<app-slug> <version>`)
+    Export {
+        /// Capture manifest/records path, or `<app-slug> <version>` from the workspace
+        #[arg(required = true, num_args = 1..=2, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Export format
+        #[arg(long, value_enum, default_value_t = ExportFormat::Har)]
+        format: ExportFormat,
+        /// Output file path
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
     },
     /// List audited app snapshots and privacy scores in the workspace
     List {
@@ -330,6 +398,9 @@ fn save_report(root: &Path, report: &TelemetryReport) -> Result<PathBuf> {
         "  Plain English [{}]: {}",
         ns.grade_label, ns.bottom_line
     );
+    if let Some(ref opt) = report.opt_out_verification {
+        println!("  Opt-Out Check [{}]: {}", opt.status.label(), opt.summary);
+    }
     if report.health != RunHealth::Ok {
         for note in &report.health_notes {
             println!("  [warn] {note}");
@@ -540,6 +611,97 @@ fn resolve_diff_targets(root: &Path, targets: &[String]) -> Result<(TelemetryRep
     }
 }
 
+fn validate_package_spec(kind: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("Invalid --{kind} package specification: '{raw}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn infer_package_display_name(pkg: &str) -> String {
+    let base = pkg.rsplit('/').next().unwrap_or(pkg);
+    base.split('@')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn resolve_export_records(
+    root: &Path,
+    targets: &[String],
+) -> Result<(Option<CaptureManifest>, Vec<CaptureRecord>)> {
+    match targets {
+        [single] => {
+            let path = Path::new(single);
+            let is_jsonl = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("jsonl"))
+                .unwrap_or(false);
+            if is_jsonl {
+                let records = read_records_jsonl_streaming(path)?;
+                return Ok((None, records));
+            }
+            let mf_file = File::open(path)
+                .with_context(|| format!("Failed to open capture manifest {}", path.display()))?;
+            let mf: CaptureManifest = serde_json::from_reader(BufReader::new(mf_file))
+                .with_context(|| format!("Failed to parse manifest JSON {}", path.display()))?;
+            let safe_records_file = Path::new(&mf.records_file)
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("Invalid recordsFile in manifest"))?;
+            let records_path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(safe_records_file);
+            let records = read_records_jsonl_streaming(&records_path)?;
+            Ok((Some(mf), records))
+        }
+        [slug, ver] => {
+            let cap_dir = root
+                .join("data")
+                .join("captures")
+                .join(safe_path_segment(slug))
+                .join(safe_path_segment(ver));
+            let mf_path = cap_dir.join("manifest.json");
+            let mf_file = File::open(&mf_path).with_context(|| {
+                format!(
+                    "No capture manifest found for '{slug}' '{ver}' at {}",
+                    mf_path.display()
+                )
+            })?;
+            let mf: CaptureManifest = serde_json::from_reader(BufReader::new(mf_file))
+                .with_context(|| format!("Failed to parse manifest JSON {}", mf_path.display()))?;
+            let safe_records_file = Path::new(&mf.records_file)
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("Invalid recordsFile in manifest"))?;
+            let records = read_records_jsonl_streaming(&cap_dir.join(safe_records_file))?;
+            Ok((Some(mf), records))
+        }
+        _ => bail!("Expected `<manifest.json|records.jsonl>` or `<app-slug> <version>`"),
+    }
+}
+
+fn spawn_interactive_stop_listener() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let tx_stdin = tx.clone();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = tx_stdin.send(true);
+    });
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(true);
+        }
+    });
+    rx
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -555,24 +717,87 @@ async fn main() -> Result<()> {
             }
             handle.wait_until_ctrl_c().await?;
         }
-        Commands::Audit {
-            name,
-            ver,
-            electron,
-            hold_ms,
-            report_options,
-            cmd,
-        } => {
+        Commands::Audit(audit_args) => {
+            let AuditArgs {
+                name,
+                ver,
+                electron,
+                hold_ms,
+                interactive,
+                verify_opt_out,
+                opt_out_env,
+                sandbox,
+                sandbox_image,
+                npm,
+                uvx,
+                cargo,
+                har,
+                report_options,
+                cmd,
+            } = *audit_args;
             let policy = report_options.load_policy()?;
-            if cmd.is_empty() {
-                bail!("Provide a command to audit after `--`, e.g.: glassbox audit -- node -v");
+            let mut extra_opt_out = Vec::with_capacity(opt_out_env.len());
+            for item in &opt_out_env {
+                extra_opt_out.push(parse_env_assignment(item)?);
             }
-            let bin = &cmd[0];
-            let args = cmd[1..].to_vec();
-            let inferred_name = Path::new(bin)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| bin.clone());
+            let run_opt_out_check = verify_opt_out || !extra_opt_out.is_empty();
+            let sandbox_mode: SandboxMode = sandbox.into();
+
+            let (npm_package, command_opt, scenario_args, inferred_name, desc_label) =
+                if let Some(pkg_raw) = npm {
+                    let pkg = validate_package_spec("npm", &pkg_raw)?;
+                    let inferred = infer_package_display_name(&pkg);
+                    let args = if cmd.is_empty() {
+                        vec!["--help".to_string()]
+                    } else {
+                        cmd
+                    };
+                    (Some(pkg.clone()), None, args, inferred, format!("npm:{pkg}"))
+                } else if let Some(pkg_raw) = uvx {
+                    let pkg = validate_package_spec("uvx", &pkg_raw)?;
+                    let inferred = infer_package_display_name(&pkg);
+                    let mut args = vec!["--".to_string(), pkg.clone()];
+                    if cmd.is_empty() {
+                        args.push("--help".to_string());
+                    } else {
+                        args.extend(cmd);
+                    }
+                    (
+                        None,
+                        Some("uvx".to_string()),
+                        args,
+                        inferred,
+                        format!("uvx:{pkg}"),
+                    )
+                } else if let Some(crate_raw) = cargo {
+                    let crate_name = validate_package_spec("cargo", &crate_raw)?;
+                    let inferred = infer_package_display_name(&crate_name);
+                    let mut args = vec![crate_name.clone()];
+                    if cmd.is_empty() {
+                        args.push("--help".to_string());
+                    } else {
+                        args.extend(cmd);
+                    }
+                    (
+                        None,
+                        Some("cargo".to_string()),
+                        args,
+                        inferred,
+                        format!("cargo:{crate_name}"),
+                    )
+                } else {
+                    if cmd.is_empty() {
+                        bail!("Provide a command after `--` (e.g. `glassbox audit -- node -v`) or pass --npm / --uvx / --cargo");
+                    }
+                    let bin = cmd[0].clone();
+                    let args = cmd[1..].to_vec();
+                    let inferred = Path::new(&bin)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| bin.clone());
+                    (None, Some(bin.clone()), args, inferred, bin)
+                };
+
             let app_name = name.unwrap_or(inferred_name);
             let slug = safe_path_segment(&app_name.to_ascii_lowercase().replace(' ', "-"));
 
@@ -592,30 +817,33 @@ async fn main() -> Result<()> {
                 } else {
                     TargetKind::Cli
                 },
-                description: format!("Ad-hoc clean-room audit of {bin}"),
+                description: format!("Ad-hoc clean-room audit of {desc_label}"),
                 homepage: None,
                 versions: vec![TargetVersionSpec {
                     version: ver,
-                    npm_package: None,
+                    npm_package,
                     bin: None,
-                    command: Some(bin.clone()),
+                    command: command_opt,
                     electron,
                     env: BTreeMap::new(),
                 }],
                 scenarios: vec![TargetScenarioSpec {
-                    name: if capped_hold_ms.is_some() {
+                    name: if interactive {
+                        "interactive".into()
+                    } else if capped_hold_ms.is_some() {
                         "idle-hold".into()
                     } else {
                         "audit".into()
                     },
                     command: None,
-                    args,
+                    args: scenario_args,
                     timeout_ms: Some(
                         capped_hold_ms
                             .map(|h| h.saturating_add(10_000))
                             .unwrap_or(30_000),
                     ),
-                    idle_hold_ms: capped_hold_ms,
+                    idle_hold_ms: if interactive { None } else { capped_hold_ms },
+                    interactive,
                     fixture_files: BTreeMap::new(),
                 }],
             };
@@ -626,15 +854,77 @@ async fn main() -> Result<()> {
                 profile.name,
                 version_label(&profile.versions[0].version)
             );
-            let cap = run_clean_room_capture(&profile, &profile.versions[0], &captures_dir).await?;
-            let report = build_telemetry_report(&cap.manifest, &cap.records);
+            let stop_rx = if interactive {
+                println!("  Interactive recording active. Use the app, then press Enter (or Ctrl+C) to stop and analyze.");
+                Some(spawn_interactive_stop_listener())
+            } else {
+                None
+            };
+            let cap = run_clean_room_capture_with_options(
+                &profile,
+                &profile.versions[0],
+                &captures_dir,
+                CaptureOptions {
+                    on_record: None,
+                    cancel_rx: None,
+                    stop_rx,
+                    sandbox_mode,
+                    sandbox_image: sandbox_image.clone(),
+                },
+            )
+            .await?;
+            let mut report = build_telemetry_report(&cap.manifest, &cap.records);
+
+            if run_opt_out_check {
+                println!("\n=== Verifying telemetry opt-out for {} ===", profile.name);
+                let opt_env = build_opt_out_env(&extra_opt_out);
+                let applied_keys: Vec<String> = opt_env.keys().cloned().collect();
+                let mut opt_version = profile.versions[0].clone();
+                opt_version.version = format!("{}-opt-out", opt_version.version);
+                opt_version.env.extend(opt_env);
+                let opt_temp = tempfile::TempDir::new()
+                    .context("Failed to create temp directory for opt-out verification")?;
+                let mut opt_profile = profile.clone();
+                for sc in &mut opt_profile.scenarios {
+                    sc.interactive = false;
+                }
+                let opt_cap = run_clean_room_capture_with_options(
+                    &opt_profile,
+                    &opt_version,
+                    opt_temp.path(),
+                    CaptureOptions {
+                        on_record: None,
+                        cancel_rx: None,
+                        stop_rx: None,
+                        sandbox_mode,
+                        sandbox_image,
+                    },
+                )
+                .await?;
+                let opt_report = build_telemetry_report(&opt_cap.manifest, &opt_cap.records);
+                report.opt_out_verification =
+                    Some(evaluate_opt_out(&report, &opt_report, applied_keys));
+            }
+
             let expected_report_path = root
                 .join("data")
                 .join("reports")
                 .join(safe_path_segment(&report.app_slug))
                 .join(format!("{}.json", safe_path_segment(&report.version)));
             report_options.ensure_sarif_does_not_collide(&expected_report_path)?;
+            if let Some(ref har_path) = har {
+                if same_target_path(har_path, &expected_report_path) {
+                    bail!(
+                        "Refusing to overwrite saved report JSON with --har at {}",
+                        har_path.display()
+                    );
+                }
+            }
             let saved_report_path = save_report(&root, &report)?;
+            if let Some(ref har_path) = har {
+                write_har(har_path, Some(&cap.manifest), &cap.records)?;
+                println!("[har] Wrote redacted HAR 1.2 -> {}", display_out_path(har_path));
+            }
             let evaluation = report_options.evaluate(&report, policy.as_ref());
             report_options.write_sarif_if_requested(
                 &report,
@@ -647,6 +937,23 @@ async fn main() -> Result<()> {
             }
             ReportOptions::enforce(evaluation.as_ref())?;
             site_result?;
+        }
+        Commands::Export {
+            targets,
+            format,
+            output,
+        } => {
+            let (manifest, records) = resolve_export_records(&root, &targets)?;
+            match format {
+                ExportFormat::Har => {
+                    write_har(&output, manifest.as_ref(), &records)?;
+                    println!(
+                        "[export] Wrote redacted HAR 1.2 ({} entries) -> {}",
+                        records.len(),
+                        display_out_path(&output)
+                    );
+                }
+            }
         }
         Commands::List { json } => {
             cmd_list(&root, json)?;

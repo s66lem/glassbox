@@ -107,6 +107,89 @@ pub struct ScenarioRunSummary {
     pub timed_out: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Env,
+    Docker,
+    Podman,
+}
+
+impl SandboxMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyBypassEndpoint {
+    pub protocol: String,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptOutStatus {
+    Respected,
+    PartiallyRespected,
+    Ignored,
+    NotApplicable,
+    Inconclusive,
+}
+
+impl OptOutStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Respected => "respected",
+            Self::PartiallyRespected => "partially_respected",
+            Self::Ignored => "ignored",
+            Self::NotApplicable => "not_applicable",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Respected => "Opt-out respected",
+            Self::PartiallyRespected => "Opt-out partially respected",
+            Self::Ignored => "Opt-out ignored",
+            Self::NotApplicable => "Already offline",
+            Self::Inconclusive => "Opt-out inconclusive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptOutVerification {
+    pub status: OptOutStatus,
+    pub summary: String,
+    pub env_vars_applied: Vec<String>,
+    pub baseline_requests: usize,
+    pub opt_out_requests: usize,
+    pub baseline_telemetry_domains: usize,
+    pub opt_out_telemetry_domains: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_out_score: Option<u8>,
+    #[serde(default)]
+    pub silenced_domains: Vec<String>,
+    #[serde(default)]
+    pub remaining_telemetry_domains: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureManifest {
@@ -128,6 +211,8 @@ pub struct CaptureManifest {
     pub total_request_bytes: usize,
     #[serde(default)]
     pub truncated_records: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypassed_proxy_endpoints: Vec<ProxyBypassEndpoint>,
     pub records_file: String,
 }
 
@@ -149,10 +234,14 @@ pub enum PayloadFormat {
     Json,
     Ndjson,
     SentryEnvelope,
+    Graphql,
     Form,
     Multipart,
     Msgpack,
+    Cbor,
     Protobuf,
+    OtlpProtobuf,
+    Grpc,
     Text,
     Binary,
 }
@@ -432,6 +521,10 @@ pub struct TelemetryReport {
     pub health_notes: Vec<String>,
     #[serde(default)]
     pub tls_blocked_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypassed_proxy_endpoints: Vec<ProxyBypassEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_out_verification: Option<OptOutVerification>,
     pub summary: ReportSummary,
     #[serde(default)]
     pub normal_summary: NormalSummary,
@@ -595,6 +688,8 @@ pub struct TargetScenarioSpec {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub idle_hold_ms: Option<u64>,
+    #[serde(default)]
+    pub interactive: bool,
     #[serde(default)]
     pub fixture_files: BTreeMap<String, String>,
 }

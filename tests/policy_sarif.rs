@@ -228,7 +228,7 @@ fn sarif_emits_deterministic_rules_results_and_context() {
         .collect();
     assert_eq!(
         rules,
-        ["GB001", "GB002", "GB003", "GB004", "GB005", "GB006", "GB010"]
+        ["GB001", "GB002", "GB003", "GB004", "GB005", "GB006", "GB007", "GB010"]
     );
     let results = run["results"].as_array().unwrap();
     let result_ids: Vec<_> = results

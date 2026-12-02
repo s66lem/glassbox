@@ -478,6 +478,71 @@ pub fn extract_fields_from_value(
     }
 }
 
+pub(crate) fn redact_url_full(raw: &str) -> String {
+    static QUERY_OR_FRAG_RE: OnceLock<Regex> = OnceLock::new();
+    let qre = QUERY_OR_FRAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&#](?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|secret|token|password|passwd|jwt|dsn|sig|signature|code|x[-_]?amz[-_]?(?:security[-_]?token|signature|credential)|sentry[-_]?(?:key|secret))=)([^&\s#]{4,})").unwrap()
+    });
+    static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    let ure = USERINFO_RE.get_or_init(|| {
+        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@?#]*:[^/\s@?#]+|[^/\s@:?#]+)(@)").unwrap()
+    });
+    let mut s = raw.to_string();
+    if ure.is_match(&s) {
+        s = ure.replace_all(&s, "${1}<redacted>${3}").into_owned();
+    }
+    if qre.is_match(&s) {
+        s = qre.replace_all(&s, "${1}<redacted>").into_owned();
+    }
+    s
+}
+
+pub(crate) fn redact_text_credentials(raw: &str) -> String {
+    if let Some(preview) = credential_preview(raw) {
+        return preview;
+    }
+    raw.to_string()
+}
+
+pub(crate) fn redact_json_value(val: &Value, path: &str, depth: usize) -> Value {
+    if depth > 16 {
+        return val.clone();
+    }
+    match val {
+        Value::String(s) => {
+            if is_credential_path(path) {
+                if let Some(preview) = credential_preview(s) {
+                    Value::String(preview)
+                } else {
+                    Value::String(REDACTED.to_string())
+                }
+            } else if let Some(preview) = credential_preview(s) {
+                Value::String(preview)
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| redact_json_value(item, path, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                out.insert(k.clone(), redact_json_value(v, &child_path, depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn extract_informative_headers(
     headers: &BTreeMap<String, String>,
 ) -> Vec<ExtractedFieldObservation> {

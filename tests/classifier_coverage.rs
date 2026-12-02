@@ -422,6 +422,7 @@ fn report_for<const N: usize>(
         total_request_bytes: body.len(),
         records_file: "records.jsonl".into(),
         truncated_records: 0,
+        bypassed_proxy_endpoints: Vec::new(),
     };
     build_telemetry_report(&manifest, &[record])
 }

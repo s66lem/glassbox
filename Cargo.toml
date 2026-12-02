@@ -1,6 +1,6 @@
 [package]
 name = "glassbox"
-version = "0.2.8"
+version = "0.3.0"
 edition = "2021"
 default-run = "glassbox"
 description = "Clean-room runtime telemetry X-Ray and version-to-version privacy diff index"
@@ -59,6 +59,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

@@ -2,6 +2,8 @@ pub mod capture;
 pub mod classifier;
 pub mod decoder;
 pub mod diff;
+pub mod har;
+pub mod opt_out;
 pub mod policy;
 pub mod sarif;
 pub mod site;

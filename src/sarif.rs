@@ -41,6 +41,7 @@ const DISCLOSURE_RULES: [(FieldRiskCategory, &str, &str, &str); 4] = [
 ];
 const TLS_BLOCKED_RULE: &str = "GB005";
 const HEALTH_RULE: &str = "GB006";
+const PROXY_BYPASS_RULE: &str = "GB007";
 const POLICY_RULE: &str = "GB010";
 
 pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEvaluation>) -> Value {
@@ -50,6 +51,7 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
     rules.extend([
         json!({"id": TLS_BLOCKED_RULE, "shortDescription": {"text": "TLS-blocked host"}}),
         json!({"id": HEALTH_RULE, "shortDescription": {"text": "Capture health degraded or failed"}}),
+        json!({"id": PROXY_BYPASS_RULE, "shortDescription": {"text": "Direct connection bypassed proxy"}}),
         json!({"id": POLICY_RULE, "shortDescription": {"text": "Policy violation"}}),
     ]);
 
@@ -168,6 +170,20 @@ pub fn build_sarif_log(report: &TelemetryReport, policy_eval: Option<&PolicyEval
             format!("TLS inspection was blocked for {host}"),
             Some(host),
             json!({}),
+        ));
+    }
+    for ep in &report.bypassed_proxy_endpoints {
+        let dest = format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port);
+        results.push(finding(
+            PROXY_BYPASS_RULE,
+            "warning",
+            format!("Direct connection bypassed proxy to {dest}"),
+            Some(&ep.remote_addr),
+            json!({
+                "protocol": ep.protocol,
+                "remotePort": ep.remote_port,
+                "processName": ep.process_name,
+            }),
         ));
     }
     if report.health != RunHealth::Ok {

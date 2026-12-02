@@ -25,6 +25,8 @@ fn report(name: &str, version: &str) -> TelemetryReport {
         health: Default::default(),
         health_notes: vec![],
         tls_blocked_hosts: vec![],
+        bypassed_proxy_endpoints: vec![],
+        opt_out_verification: None,
         summary: ReportSummary {
             total_requests: 0,
             total_request_bytes: 0,

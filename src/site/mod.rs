@@ -6,15 +6,51 @@ use crate::types::{
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static SITE_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+struct WorkspaceMutex(Mutex<bool>);
+
+struct WorkspaceMutexGuard {
+    lock: Arc<WorkspaceMutex>,
+}
+
+impl WorkspaceMutex {
+    fn try_acquire(self: &Arc<Self>) -> Option<WorkspaceMutexGuard> {
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if *held {
+            None
+        } else {
+            *held = true;
+            Some(WorkspaceMutexGuard {
+                lock: Arc::clone(self),
+            })
+        }
+    }
+}
+
+impl Drop for WorkspaceMutexGuard {
+    fn drop(&mut self) {
+        let mut held = self.lock.0.lock().unwrap_or_else(|p| p.into_inner());
+        *held = false;
+    }
+}
+
+fn workspace_publish_mutex(lock_dir: &Path) -> Arc<WorkspaceMutex> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<WorkspaceMutex>>>> = OnceLock::new();
+    let key = fs::canonicalize(lock_dir).unwrap_or_else(|_| lock_dir.to_path_buf());
+    let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(WorkspaceMutex(Mutex::new(false)))),
+    )
+}
 
 fn tuple_fingerprint(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
@@ -1283,31 +1319,30 @@ fn collect_json_files<T: DeserializeOwned>(dir: &Path) -> Result<Vec<T>> {
 }
 
 struct PublishLockGuard {
-    _proc_guard: std::sync::MutexGuard<'static, ()>,
+    _proc_guard: WorkspaceMutexGuard,
     _file: fs::File,
 }
 
-/// Acquires both the in-process mutex and a cross-process advisory file lock using non-blocking
-/// `try_lock()` with a bounded deadline and shutdown cancellation so desktop exit can never hang
-/// indefinitely waiting on another process's lock.
+/// Acquires both the per-workspace in-process mutex and a cross-process advisory file lock using
+/// non-blocking `try_lock()` with a bounded deadline and shutdown cancellation so desktop exit can
+/// never hang indefinitely waiting on another process's lock, while independent workspaces never
+/// contend with each other.
 fn acquire_publish_lock(lock_dir: &Path, cancel: Option<&AtomicBool>) -> Result<PublishLockGuard> {
     let deadline = Instant::now() + Duration::from_secs(5);
+    create_dir_all_durable(lock_dir)?;
+    let ws_mutex = workspace_publish_mutex(lock_dir);
     let proc_guard = loop {
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             bail!("Publication cancelled during shutdown");
         }
-        match SITE_PROCESS_LOCK.try_lock() {
-            Ok(g) => break g,
-            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    bail!("Timed out waiting for in-process site publish lock");
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+        if let Some(g) = ws_mutex.try_acquire() {
+            break g;
         }
+        if Instant::now() >= deadline {
+            bail!("Timed out waiting for in-process site publish lock");
+        }
+        std::thread::sleep(Duration::from_millis(25));
     };
-    create_dir_all_durable(lock_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -2591,10 +2626,15 @@ fn purge_captures_for_snapshot(root: &Path, slug: &str, version: &str) -> Result
                 continue;
             }
             if ft.is_dir() {
-                if let Ok(cp) = p.canonicalize() {
-                    if cp.starts_with(&canon_root) {
+                match p.canonicalize() {
+                    Ok(cp) if cp.starts_with(&canon_root) => {
                         stack.push(cp.clone());
                         candidate_dirs.push(cp);
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        errors.push(format!("{}: {err}", p.display()));
                     }
                 }
             } else if ft.is_file() {

@@ -5,6 +5,8 @@ use crate::capture::proxy::OnRecordCallback;
 use crate::classifier::disclosure::build_telemetry_report;
 use crate::decoder::payload::{decode_query_string, decode_request_body};
 use crate::diff::engine::diff_telemetry_reports;
+use crate::har::build_har_log;
+use crate::opt_out::{build_opt_out_env, evaluate_opt_out};
 use crate::site::{
     deduplicate_diffs, deduplicate_reports, delete_report_and_rebuild, publish_diff,
     publish_profile_diffs_and_site, publish_report,
@@ -62,6 +64,8 @@ struct UiJob {
     started_at_ms: u64,
     request_count: usize,
     live_packets: Vec<LivePacket>,
+    #[serde(default)]
+    interactive: bool,
     result_slug: Option<String>,
     result_version: Option<String>,
 }
@@ -87,6 +91,10 @@ struct AuditRequest {
     #[serde(default)]
     electron: bool,
     hold_ms: Option<u64>,
+    #[serde(default)]
+    interactive: bool,
+    #[serde(default)]
+    verify_opt_out: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +140,7 @@ struct InspectedRecord {
 struct LifecycleState {
     shutting_down: bool,
     active_cancels: HashMap<String, watch::Sender<bool>>,
+    active_stops: HashMap<String, watch::Sender<bool>>,
     active_jobs: Vec<tokio::task::JoinHandle<()>>,
     /// Tracks in-flight `spawn_blocking` report/diff/site publication tasks so GUI exit awaits
     /// atomic completion even if an outer async job is aborted.
@@ -168,6 +177,7 @@ impl UiServerHandle {
             for (_, tx) in lc.active_cancels.drain() {
                 let _ = tx.send(true);
             }
+            lc.active_stops.clear();
         }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
@@ -278,6 +288,7 @@ async fn start_ui_server_with_mode(
         lifecycle: Mutex::new(LifecycleState {
             shutting_down: false,
             active_cancels: HashMap::new(),
+            active_stops: HashMap::new(),
             active_jobs: Vec::new(),
             active_publishes: Vec::new(),
         }),
@@ -745,11 +756,11 @@ fn update_job(state: &UiState, id: &str, f: impl FnOnce(&mut UiJob)) {
     }
 }
 
-/// Atomically verifies shutdown state, registers job metadata & cancel channel, spawns the
+/// Atomically verifies shutdown state, registers job metadata & cancel/stop channels, spawns the
 /// background capture task, and records its JoinHandle under one lifecycle lock.
 fn admit_and_spawn_job<F, Fut>(state: &UiState, job: &UiJob, spawn_fn: F) -> bool
 where
-    F: FnOnce(watch::Receiver<bool>) -> Fut,
+    F: FnOnce(watch::Receiver<bool>, watch::Receiver<bool>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let Ok(mut lc) = state.lifecycle.lock() else {
@@ -759,11 +770,13 @@ where
         return false;
     }
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
     lc.active_cancels.insert(job.id.clone(), cancel_tx);
+    lc.active_stops.insert(job.id.clone(), stop_tx);
     if let Ok(mut map) = state.jobs.lock() {
         map.insert(job.id.clone(), job.clone());
     }
-    let handle = tokio::spawn(spawn_fn(cancel_rx));
+    let handle = tokio::spawn(spawn_fn(cancel_rx, stop_rx));
     lc.active_jobs.retain(|h| !h.is_finished());
     lc.active_jobs.push(handle);
     true
@@ -772,7 +785,39 @@ where
 fn clear_job_cancel(state: &UiState, job_id: &str) {
     if let Ok(mut lc) = state.lifecycle.lock() {
         lc.active_cancels.remove(job_id);
+        lc.active_stops.remove(job_id);
     }
+}
+
+fn load_har_for_snapshot(
+    root: &Path,
+    slug: &str,
+    version: &str,
+    expected_run_id: Option<&str>,
+    expected_captured_at: Option<&str>,
+) -> Option<serde_json::Value> {
+    let path =
+        find_capture_records_path(root, slug, version, expected_run_id, expected_captured_at)?;
+    let file = File::open(&path).ok()?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    for line in reader.lines().take(2000) {
+        let Ok(line) = line else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<CaptureRecord>(trimmed) {
+            records.push(rec);
+        }
+    }
+    let manifest = path
+        .parent()
+        .and_then(|dir| File::open(dir.join("manifest.json")).ok())
+        .and_then(|f| serde_json::from_reader::<_, CaptureManifest>(BufReader::new(f)).ok());
+    Some(build_har_log(manifest.as_ref(), &records))
 }
 
 /// Runs a blocking report/diff/site publication on Tokio's blocking pool while tracking the
@@ -947,6 +992,55 @@ async fn handle_http(
             ));
         }
 
+        if path == "/api/har" {
+            let mut slug_param: Option<String> = None;
+            let mut version_param: Option<String> = None;
+            let mut run_id_param: Option<String> = None;
+            let mut captured_at_param: Option<String> = None;
+            if let Some(q) = req.uri().query() {
+                for pair in q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let decoded = percent_decode_segment(v);
+                        match k {
+                            "slug" => slug_param = Some(decoded),
+                            "version" => version_param = Some(decoded),
+                            "runId" if !decoded.is_empty() => run_id_param = Some(decoded),
+                            "capturedAt" if !decoded.is_empty() => captured_at_param = Some(decoded),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let (Some(s), Some(v)) = (slug_param, version_param) {
+                let root = state.root.clone();
+                let har_opt = tokio::task::spawn_blocking(move || {
+                    load_har_for_snapshot(
+                        &root,
+                        &s,
+                        &v,
+                        run_id_param.as_deref(),
+                        captured_at_param.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                return match har_opt {
+                    Some(har) => Ok(json_resp(StatusCode::OK, &har)),
+                    None => Ok(text_resp(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        "Raw capture not found for this snapshot",
+                    )),
+                };
+            }
+            return Ok(text_resp(
+                StatusCode::BAD_REQUEST,
+                "text/plain",
+                "Missing slug or version query parameter",
+            ));
+        }
+
         if let Some(rest) = path.strip_prefix("/api/records/") {
             if let Some((slug, version)) = rest.split_once('/') {
                 let root = state.root.clone();
@@ -1021,6 +1115,30 @@ async fn handle_http(
     }
 
     if method == Method::POST && path.starts_with("/api/") {
+        if let Some(rest) = path.strip_prefix("/api/jobs/") {
+            if let Some(job_id) = rest.strip_suffix("/stop") {
+                let signaled = state
+                    .lifecycle
+                    .lock()
+                    .ok()
+                    .and_then(|lc| lc.active_stops.get(job_id).cloned())
+                    .map(|tx| tx.send(true).is_ok())
+                    .unwrap_or(false);
+                return if signaled {
+                    update_job(&state, job_id, |j| {
+                        j.message = "Stopping recording and building report...".to_string();
+                    });
+                    Ok(json_resp(StatusCode::OK, &serde_json::json!({ "stopped": true })))
+                } else {
+                    Ok(text_resp(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        "No active recording found for job",
+                    ))
+                };
+            }
+        }
+
         let body_bytes = match read_bounded_api_body(req.into_body()).await {
             Ok(b) => b,
             Err(StatusCode::PAYLOAD_TOO_LARGE) => {
@@ -1089,22 +1207,30 @@ async fn handle_http(
             let slug = safe_path_segment(&app_name.to_ascii_lowercase().replace(' ', "-"));
 
             let job_id = Uuid::new_v4().to_string();
+            let is_interactive = payload.interactive;
+            let verify_opt_out = payload.verify_opt_out;
             let job = UiJob {
                 id: job_id.clone(),
                 label: format!("Checking {app_name} {}", crate::version_label(&version)),
                 status: "running".to_string(),
-                message: "Running in an environment-isolated sandbox (temp profile/home; not an OS container)."
-                    .to_string(),
+                message: if is_interactive {
+                    "Interactive recording active — use the app, then click Stop & Analyze."
+                        .to_string()
+                } else {
+                    "Running in an environment-isolated sandbox (temp profile/home; not an OS container)."
+                        .to_string()
+                },
                 started_at_ms: now_epoch_ms(),
                 request_count: 0,
                 live_packets: Vec::new(),
+                interactive: is_interactive,
                 result_slug: None,
                 result_version: None,
             };
 
             let bg_state = Arc::clone(&state);
             let bg_job_id = job_id.clone();
-            let admitted = admit_and_spawn_job(&state, &job, move |cancel_rx| async move {
+            let admitted = admit_and_spawn_job(&state, &job, move |cancel_rx, stop_rx| async move {
                 let profile = TargetProfile {
                     slug: slug.clone(),
                     name: app_name.clone(),
@@ -1124,7 +1250,9 @@ async fn handle_http(
                         env: BTreeMap::new(),
                     }],
                     scenarios: vec![TargetScenarioSpec {
-                        name: if capped_hold_ms.is_some() {
+                        name: if is_interactive {
+                            "interactive".into()
+                        } else if capped_hold_ms.is_some() {
                             "idle-hold".into()
                         } else {
                             "audit".into()
@@ -1136,7 +1264,8 @@ async fn handle_http(
                                 .map(|h| h.saturating_add(10_000))
                                 .unwrap_or(30_000),
                         ),
-                        idle_hold_ms: capped_hold_ms,
+                        idle_hold_ms: if is_interactive { None } else { capped_hold_ms },
+                        interactive: is_interactive,
                         fixture_files: BTreeMap::new(),
                     }],
                 };
@@ -1149,16 +1278,52 @@ async fn handle_http(
                     &cap_dir,
                     CaptureOptions {
                         on_record: Some(hook),
-                        cancel_rx: Some(cancel_rx),
+                        cancel_rx: Some(cancel_rx.clone()),
+                        stop_rx: if is_interactive { Some(stop_rx) } else { None },
+                        ..Default::default()
                     },
                 )
                 .await
                 {
                     Ok(cap) => {
+                        let mut report = build_telemetry_report(&cap.manifest, &cap.records);
+                        if verify_opt_out {
+                            update_job(&bg_state, &bg_job_id, |j| {
+                                j.interactive = false;
+                                j.message = "Verifying telemetry opt-out (re-running with DO_NOT_TRACK=1 and standard disable vars)...".to_string();
+                            });
+                            let opt_env = build_opt_out_env(&[]);
+                            let applied_keys: Vec<String> = opt_env.keys().cloned().collect();
+                            let mut opt_version = profile.versions[0].clone();
+                            opt_version.version = format!("{}-opt-out", opt_version.version);
+                            opt_version.env.extend(opt_env);
+                            let mut opt_profile = profile.clone();
+                            for sc in &mut opt_profile.scenarios {
+                                sc.interactive = false;
+                            }
+                            if let Ok(opt_temp) = tempfile::TempDir::new() {
+                                if let Ok(opt_cap) = run_clean_room_capture_with_options(
+                                    &opt_profile,
+                                    &opt_version,
+                                    opt_temp.path(),
+                                    CaptureOptions {
+                                        on_record: None,
+                                        cancel_rx: Some(cancel_rx),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                {
+                                    let opt_rep =
+                                        build_telemetry_report(&opt_cap.manifest, &opt_cap.records);
+                                    report.opt_out_verification =
+                                        Some(evaluate_opt_out(&report, &opt_rep, applied_keys));
+                                }
+                            }
+                        }
                         let root_for_save = bg_state.root.clone();
                         let cancel_flag = Arc::clone(&bg_state.shutting_down_flag);
                         let save_res = run_tracked_publish(&bg_state, move || {
-                            let report = build_telemetry_report(&cap.manifest, &cap.records);
                             persist_report_and_site(&root_for_save, &report, &cancel_flag)?;
                             Ok(report)
                         })
@@ -1167,6 +1332,7 @@ async fn handle_http(
                             Ok(report) => {
                                 update_job(&bg_state, &bg_job_id, |j| {
                                     j.status = "done".into();
+                                    j.interactive = false;
                                     j.message = report.normal_summary.caught_line.clone();
                                     j.result_slug = Some(report.app_slug.clone());
                                     j.result_version = Some(report.version.clone());
@@ -1175,6 +1341,7 @@ async fn handle_http(
                             Err(err) => {
                                 update_job(&bg_state, &bg_job_id, |j| {
                                     j.status = "error".into();
+                                    j.interactive = false;
                                     j.message = format!("Failed to save report: {err}");
                                 });
                             }
@@ -1183,6 +1350,7 @@ async fn handle_http(
                     Err(err) => {
                         update_job(&bg_state, &bg_job_id, |j| {
                             j.status = "error".into();
+                            j.interactive = false;
                             j.message = format!("Capture failed: {err}");
                         });
                     }
@@ -1248,13 +1416,14 @@ async fn handle_http(
                 started_at_ms: now_epoch_ms(),
                 request_count: 0,
                 live_packets: Vec::new(),
+                interactive: false,
                 result_slug: None,
                 result_version: None,
             };
 
             let bg_state = Arc::clone(&state);
             let bg_job_id = job_id.clone();
-            let admitted = admit_and_spawn_job(&state, &job, move |cancel_rx| async move {
+            let admitted = admit_and_spawn_job(&state, &job, move |cancel_rx, _stop_rx| async move {
                 let cap_dir = bg_state.root.join("data").join("captures");
                 let mut reports = Vec::new();
                 for vs in &spec.versions {
@@ -1273,6 +1442,7 @@ async fn handle_http(
                         CaptureOptions {
                             on_record: Some(hook),
                             cancel_rx: Some(cancel_rx.clone()),
+                            ..Default::default()
                         },
                     )
                     .await

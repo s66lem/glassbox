@@ -5,8 +5,8 @@ use crate::decoder::payload::{decode_query_string, decode_request_body};
 use crate::types::{
     CaptureManifest, CaptureOutcome, CaptureRecord, DisclosureItem, DomainCategory, DomainSummary,
     EndpointSummary, FieldRiskCategory, NormalBucket, NormalSummary, NormalizedField,
-    PayloadEncoding, PayloadFormat, ReportSummary, RunHealth, ScenarioRunSummary, TelemetryReport,
-    TelemetryStatus,
+    PayloadEncoding, PayloadFormat, ProxyBypassEndpoint, ReportSummary, RunHealth,
+    ScenarioRunSummary, TelemetryReport, TelemetryStatus,
 };
 use base64::Engine as _;
 use chrono::Utc;
@@ -282,6 +282,7 @@ fn compute_privacy_score(
     truncated_records: usize,
     inspected_domains: &[DomainSummary],
     tls_blocked_hosts: &[String],
+    bypassed_proxy_endpoints: &[ProxyBypassEndpoint],
     pii: usize,
     hw: usize,
     track: usize,
@@ -289,20 +290,25 @@ fn compute_privacy_score(
     env_ctx: usize,
 ) -> (Option<u8>, String, bool, Vec<String>) {
     // Never award a numeric privacy score when no outbound traffic could be verified due to
-    // failure, truncation, TLS blocking, interruption, or early exit.
+    // failure, truncation, TLS blocking, proxy bypass, interruption, or early exit.
     if health == RunHealth::Failed
         || (inspected_requests == 0
             && (truncated_records > 0
                 || interrupted_connects > 0
                 || !tls_blocked_hosts.is_empty()
+                || !bypassed_proxy_endpoints.is_empty()
                 || health == RunHealth::Degraded))
     {
-        return (
-            None,
-            "—".to_string(),
-            false,
-            vec!["Score withheld: capture did not complete cleanly with inspectable traffic.".to_string()],
-        );
+        let reason = if !bypassed_proxy_endpoints.is_empty() && inspected_requests == 0 {
+            format!(
+                "Score withheld: target made {} direct outbound {} bypassing the proxy.",
+                bypassed_proxy_endpoints.len(),
+                plural(bypassed_proxy_endpoints.len(), "connection", "connections")
+            )
+        } else {
+            "Score withheld: capture did not complete cleanly with inspectable traffic.".to_string()
+        };
+        return (None, "—".to_string(), false, vec![reason]);
     }
 
     let mut score: i32 = 100;
@@ -386,6 +392,15 @@ fn compute_privacy_score(
             plural(n, "server", "servers")
         ));
     }
+    if !bypassed_proxy_endpoints.is_empty() {
+        provisional = true;
+        score = (score - 15).min(64);
+        let n = bypassed_proxy_endpoints.len();
+        breakdown.push(format!(
+            "-15 Direct connections bypassed proxy ({n} {})",
+            plural(n, "endpoint", "endpoints")
+        ));
+    }
     if non_tls_degraded || truncated_records > 0 || interrupted_connects > 0 {
         provisional = true;
         score = (score - 8).min(79);
@@ -421,6 +436,7 @@ fn build_normal_summary(
     inspected_domains: &[DomainSummary],
     fields: &[NormalizedField],
     tls_blocked_hosts: &[String],
+    bypassed_proxy_endpoints: &[ProxyBypassEndpoint],
     risk: &BTreeMap<FieldRiskCategory, usize>,
 ) -> NormalSummary {
     let pii = *risk.get(&FieldRiskCategory::UserIdentity).unwrap_or(&0);
@@ -526,6 +542,25 @@ fn build_normal_summary(
         });
     }
 
+    if !bypassed_proxy_endpoints.is_empty() {
+        let n = bypassed_proxy_endpoints.len();
+        let sample = bypassed_proxy_endpoints
+            .iter()
+            .take(5)
+            .map(|ep| format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        buckets.push(NormalBucket {
+            title: "Bypassed Proxy".into(),
+            level: "concerning".into(),
+            status: format!("{n} direct {}", plural(n, "connection", "connections")),
+            details: format!(
+                "Ignored proxy settings and connected directly to {} — those payloads could not be inspected.",
+                sample
+            ),
+        });
+    }
+
     let msg_word = plural(inspected_requests, "message", "messages");
     let co_word = plural(unique_vendors.len(), "company", "companies");
     let blocked_n = blocked_requests.max(tls_blocked_hosts.len());
@@ -554,7 +589,13 @@ fn build_normal_summary(
             )
         }
     } else if inspected_requests == 0 {
-        if truncated_records > 0 {
+        if !bypassed_proxy_endpoints.is_empty() {
+            let n = bypassed_proxy_endpoints.len();
+            format!(
+                "Made {n} direct outbound {} bypassing the proxy (traffic could not be inspected).",
+                plural(n, "connection", "connections")
+            )
+        } else if truncated_records > 0 {
             format!(
                 "Hit the capture limit ({truncated_records} {} omitted — activity incomplete).",
                 plural(truncated_records, "request", "requests")
@@ -707,6 +748,18 @@ fn build_normal_summary(
         )
     };
 
+    // Never grade an app "safe" when it bypassed the proxy with direct connections.
+    if !bypassed_proxy_endpoints.is_empty() && (grade_level == "safe" || grade_label == "Quiet (Partial result)") {
+        let n = bypassed_proxy_endpoints.len();
+        grade_level = "concerning".into();
+        grade_label = "Bypassed Proxy".into();
+        bottom_line = format!(
+            "{app_name} made {n} direct outbound {} ignoring Glassbox's proxy settings, so that traffic could not be inspected.",
+            plural(n, "connection", "connections")
+        );
+        what_you_can_do = "Re-run with --sandbox docker (or firewall rules) to isolate and inspect apps that ignore HTTP_PROXY/HTTPS_PROXY.".into();
+    }
+
     // Never grade an app "safe" when one or more servers blocked traffic inspection.
     if !tls_blocked_hosts.is_empty() && grade_level == "safe" {
         let n = tls_blocked_hosts.len();
@@ -737,6 +790,7 @@ fn build_normal_summary(
         && grade_label != "Partly Hidden"
         && grade_label != "Incomplete Capture"
         && grade_label != "Blocked Inspection"
+        && grade_label != "Bypassed Proxy"
         && !grade_label.ends_with(partial_suffix)
     {
         grade_label.push_str(partial_suffix);
@@ -753,6 +807,7 @@ fn build_normal_summary(
         truncated_records,
         inspected_domains,
         tls_blocked_hosts,
+        bypassed_proxy_endpoints,
         pii,
         hw,
         track,
@@ -1027,7 +1082,11 @@ pub fn build_telemetry_report(
         .unwrap_or(&0);
 
     let telemetry_status = if inspected_requests == 0 {
-        if manifest.truncated_records > 0 || interrupted_connects > 0 || failed_uploads > 0 {
+        if manifest.truncated_records > 0
+            || interrupted_connects > 0
+            || failed_uploads > 0
+            || !manifest.bypassed_proxy_endpoints.is_empty()
+        {
             TelemetryStatus::Incomplete
         } else if blocked_requests > 0 {
             TelemetryStatus::Minimal
@@ -1086,6 +1145,23 @@ pub fn build_telemetry_report(
             plural(tls_blocked_hosts.len(), "host", "hosts")
         ));
     }
+    let bypassed_proxy_endpoints = manifest.bypassed_proxy_endpoints.clone();
+    if !bypassed_proxy_endpoints.is_empty() {
+        if health == RunHealth::Ok {
+            health = RunHealth::Degraded;
+        }
+        let sample = bypassed_proxy_endpoints
+            .iter()
+            .take(5)
+            .map(|ep| format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        health_notes.push(format!(
+            "Detected {} direct outbound {} that bypassed the proxy ({sample}); those payloads could not be inspected.",
+            bypassed_proxy_endpoints.len(),
+            plural(bypassed_proxy_endpoints.len(), "connection", "connections")
+        ));
+    }
     let inspected_domains: Vec<DomainSummary> = domains
         .iter()
         .filter(|d| inspected_hosts.contains(d.host.as_str()))
@@ -1102,6 +1178,7 @@ pub fn build_telemetry_report(
         &inspected_domains,
         &fields,
         &tls_blocked_hosts,
+        &bypassed_proxy_endpoints,
         &risk_breakdown,
     );
 
@@ -1121,6 +1198,8 @@ pub fn build_telemetry_report(
         health,
         health_notes,
         tls_blocked_hosts,
+        bypassed_proxy_endpoints,
+        opt_out_verification: None,
         summary: ReportSummary {
             total_requests: records.len(),
             total_request_bytes: records.iter().map(|r| r.request_body_bytes).sum(),

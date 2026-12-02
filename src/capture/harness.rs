@@ -1,12 +1,14 @@
+use crate::capture::bypass_watcher::ProxyBypassWatcher;
 use crate::capture::process_map::RootProcessHint;
 use crate::capture::proxy::{GlassboxMitmProxy, MitmProxyOptions, OnRecordCallback};
 use crate::types::{
-    CaptureManifest, CaptureRecord, CleanRoomInfo, ScenarioRunSummary, TargetProfile,
-    TargetScenarioSpec, TargetVersionSpec, TlsMode,
+    CaptureManifest, CaptureRecord, CleanRoomInfo, ProxyBypassEndpoint, SandboxMode,
+    ScenarioRunSummary, TargetProfile, TargetScenarioSpec, TargetVersionSpec, TlsMode,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -26,7 +28,14 @@ pub struct CaptureRunResult {
 #[derive(Default)]
 pub struct CaptureOptions {
     pub on_record: Option<OnRecordCallback>,
+    /// Aborts capture and discards partial results (e.g. app shutdown or cancel).
     pub cancel_rx: Option<watch::Receiver<bool>>,
+    /// Gracefully ends an interactive recording and finalizes the report.
+    pub stop_rx: Option<watch::Receiver<bool>>,
+    /// Isolation backend: `Env` (default clean-room) or `Docker`/`Podman` OS container.
+    pub sandbox_mode: SandboxMode,
+    /// Container image used when `sandbox_mode` is `Docker` or `Podman` (default: `alpine:3.20`).
+    pub sandbox_image: Option<String>,
 }
 
 struct LaunchContext<'a> {
@@ -34,9 +43,105 @@ struct LaunchContext<'a> {
     is_electron: bool,
     work_dir: &'a Path,
     clean_home: &'a Path,
+    ca_cert_path: &'a Path,
     proxy_url: &'a str,
+    proxy_port: u16,
     spki_pin: &'a str,
     env_map: &'a BTreeMap<String, String>,
+    extra_env: &'a BTreeMap<String, String>,
+    sandbox_mode: SandboxMode,
+    sandbox_image: &'a str,
+}
+
+/// Validates and builds hardened `docker run` / `podman run` arguments for optional OS container
+/// sandboxing. Keeps the container read-only with dropped Linux capabilities, no privilege
+/// escalation, bounded PIDs/memory, and read-only CA certificate injection.
+#[allow(clippy::too_many_arguments)]
+pub fn build_container_run_args(
+    mode: SandboxMode,
+    image: &str,
+    ca_cert_path: &Path,
+    work_dir: &Path,
+    proxy_port: u16,
+    extra_env: &BTreeMap<String, String>,
+    command: &str,
+    args: &[String],
+) -> Result<Vec<String>> {
+    if mode == SandboxMode::Env {
+        bail!("build_container_run_args called with SandboxMode::Env");
+    }
+    let trimmed_img = image.trim();
+    if trimmed_img.is_empty()
+        || trimmed_img.starts_with('-')
+        || trimmed_img.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("Invalid container sandbox image name: {image}");
+    }
+    if command.trim().is_empty() || command.contains('\0') {
+        bail!("Invalid container command");
+    }
+
+    let container_proxy = format!("http://host.docker.internal:{proxy_port}");
+    let ca_mount = format!("{}:/etc/glassbox/ca.pem:ro", ca_cert_path.display());
+    let work_mount = format!("{}:/work:rw", work_dir.display());
+
+    let mut out = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges:true".to_string(),
+        "--pids-limit=256".to_string(),
+        "--memory=1g".to_string(),
+        "--read-only".to_string(),
+        "--tmpfs=/tmp:rw,noexec,nosuid,size=128m".to_string(),
+        "--tmpfs=/home/sandbox:rw,nosuid,size=128m".to_string(),
+        "--add-host=host.docker.internal:host-gateway".to_string(),
+        "-v".to_string(),
+        ca_mount,
+        "-v".to_string(),
+        work_mount,
+        "-w".to_string(),
+        "/work".to_string(),
+        "-e".to_string(),
+        "HOME=/home/sandbox".to_string(),
+        "-e".to_string(),
+        format!("HTTP_PROXY={container_proxy}"),
+        "-e".to_string(),
+        format!("HTTPS_PROXY={container_proxy}"),
+        "-e".to_string(),
+        format!("ALL_PROXY={container_proxy}"),
+        "-e".to_string(),
+        format!("http_proxy={container_proxy}"),
+        "-e".to_string(),
+        format!("https_proxy={container_proxy}"),
+        "-e".to_string(),
+        "NO_PROXY=".to_string(),
+        "-e".to_string(),
+        "no_proxy=".to_string(),
+        "-e".to_string(),
+        "NODE_USE_ENV_PROXY=1".to_string(),
+        "-e".to_string(),
+        "SSL_CERT_FILE=/etc/glassbox/ca.pem".to_string(),
+        "-e".to_string(),
+        "NODE_EXTRA_CA_CERTS=/etc/glassbox/ca.pem".to_string(),
+        "-e".to_string(),
+        "REQUESTS_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
+        "-e".to_string(),
+        "CURL_CA_BUNDLE=/etc/glassbox/ca.pem".to_string(),
+    ];
+
+    for (k, v) in extra_env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        out.push("-e".to_string());
+        out.push(format!("{k}={v}"));
+    }
+
+    out.push(trimmed_img.to_string());
+    out.push(command.to_string());
+    out.extend(args.iter().cloned());
+    Ok(out)
 }
 
 /// OS-level subprocess tree containment:
@@ -538,7 +643,7 @@ pub async fn run_clean_room_capture_with_hook(
         output_dir,
         CaptureOptions {
             on_record,
-            cancel_rx: None,
+            ..Default::default()
         },
     )
     .await
@@ -711,6 +816,12 @@ pub async fn run_clean_room_capture_with_options(
     }
 
     let mut cancel_rx = options.cancel_rx;
+    let mut stop_rx = options.stop_rx;
+    let sandbox_mode = options.sandbox_mode;
+    let sandbox_image = options
+        .sandbox_image
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "alpine:3.20".to_string());
 
     // 1. Pre-install pinned npm package OUTSIDE the proxy in a clean env with --ignore-scripts.
     let mut resolved_command = version_spec.command.clone().unwrap_or_default();
@@ -881,9 +992,15 @@ pub async fn run_clean_room_capture_with_options(
     let records_path = final_dir.join(&records_file);
 
     // Start high-speed Rust MITM proxy spooling directly to the immutable generation file.
+    let bind_addr = if sandbox_mode == SandboxMode::Env {
+        None
+    } else {
+        Some(SocketAddr::from(([0, 0, 0, 0], 0)))
+    };
     let proxy = GlassboxMitmProxy::start(MitmProxyOptions {
         on_record: options.on_record,
         spool_path: Some(records_path.clone()),
+        bind_addr,
         ..Default::default()
     })
     .await?;
@@ -912,12 +1029,18 @@ pub async fn run_clean_room_capture_with_options(
         is_electron: version_spec.electron,
         work_dir: &work_dir,
         clean_home: &clean_home,
+        ca_cert_path: &ca_cert_path,
         proxy_url: &proxy_url,
+        proxy_port: proxy.port,
         spki_pin: &spki_pin,
         env_map: &env_map,
+        extra_env: &version_spec.env,
+        sandbox_mode,
+        sandbox_image: &sandbox_image,
     };
 
     let mut scenario_results = Vec::with_capacity(profile.scenarios.len());
+    let mut bypassed_set: BTreeSet<ProxyBypassEndpoint> = BTreeSet::new();
     for scenario in &profile.scenarios {
         if let Some(ref crx) = cancel_rx {
             if *crx.borrow() {
@@ -926,13 +1049,29 @@ pub async fn run_clean_room_capture_with_options(
                 bail!("Capture cancelled");
             }
         }
-        match run_scenario(scenario, &ctx, &proxy, cancel_rx.as_mut()).await {
-            Ok(summary) => scenario_results.push(summary),
+        match run_scenario(
+            scenario,
+            &ctx,
+            &proxy,
+            cancel_rx.as_mut(),
+            stop_rx.as_mut(),
+        )
+        .await
+        {
+            Ok((summary, bypassed)) => {
+                scenario_results.push(summary);
+                for ep in bypassed {
+                    bypassed_set.insert(ep);
+                }
+            }
             Err(e) => {
                 let _ = proxy.stop().await;
                 let _ = fs::remove_file(&records_path).await;
                 return Err(e);
             }
+        }
+        if stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(750)).await;
     }
@@ -948,6 +1087,11 @@ pub async fn run_clean_room_capture_with_options(
     // 3. Publish atomically by swapping manifest.json to point at the immutable generation file.
     // Prior manifests and record generations remain intact until the atomic rename commits.
     let total_request_bytes = records.iter().map(|r| r.request_body_bytes).sum();
+    let (isolation_level, os_container) = match sandbox_mode {
+        SandboxMode::Env => ("env_sandbox".to_string(), false),
+        SandboxMode::Docker => ("docker_container".to_string(), true),
+        SandboxMode::Podman => ("podman_container".to_string(), true),
+    };
     let manifest = CaptureManifest {
         schema_version: "1.0".to_string(),
         run_id: run_id.clone(),
@@ -963,8 +1107,8 @@ pub async fn run_clean_room_capture_with_options(
         tls_mode,
         clean_room: CleanRoomInfo {
             isolated_home: true,
-            isolation_level: "env_sandbox".to_string(),
-            os_container: false,
+            isolation_level,
+            os_container,
             ca_fingerprint_sha256: ca_fp,
         },
         scenarios: scenario_results,
@@ -972,6 +1116,7 @@ pub async fn run_clean_room_capture_with_options(
         total_request_bytes,
         records_file: records_file.clone(),
         truncated_records,
+        bypassed_proxy_endpoints: bypassed_set.into_iter().collect(),
     };
 
     let final_dir_for_commit = final_dir.clone();
@@ -990,12 +1135,25 @@ pub async fn run_clean_room_capture_with_options(
     })
 }
 
+async fn wait_flag_true(rx: Option<&mut watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => {
+            if *r.borrow() {
+                return;
+            }
+            let _ = r.wait_for(|v| *v).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn run_scenario(
     scenario: &TargetScenarioSpec,
     ctx: &LaunchContext<'_>,
     proxy: &GlassboxMitmProxy,
     cancel_rx: Option<&mut watch::Receiver<bool>>,
-) -> Result<ScenarioRunSummary> {
+    stop_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<(ScenarioRunSummary, Vec<ProxyBypassEndpoint>)> {
     for (rel_path, content) in &scenario.fixture_files {
         let full = resolve_contained_fixture(ctx.work_dir, rel_path)?;
         if let Some(parent) = full.parent() {
@@ -1006,7 +1164,7 @@ async fn run_scenario(
 
     let cmd_str = scenario.command.as_deref().unwrap_or(ctx.resolved_command);
     let mut args = Vec::new();
-    if ctx.is_electron {
+    if ctx.is_electron && ctx.sandbox_mode == SandboxMode::Env {
         args.push(format!("--proxy-server={}", ctx.proxy_url));
         args.push("--proxy-bypass-list=<-loopback>".to_string());
         args.push("--disable-quic".to_string());
@@ -1031,24 +1189,71 @@ async fn run_scenario(
     let start_instant = Instant::now();
     let timeout = Duration::from_millis(scenario.timeout_ms.unwrap_or(30_000));
 
-    let mut cmd = spawn_command_cross_platform(cmd_str, &args)?;
-    cmd.current_dir(ctx.work_dir)
-        .env_clear()
-        .envs(ctx.env_map)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = if ctx.sandbox_mode == SandboxMode::Env {
+        let mut c = spawn_command_cross_platform(cmd_str, &args)?;
+        c.current_dir(ctx.work_dir)
+            .env_clear()
+            .envs(ctx.env_map)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    } else {
+        let runtime_bin = ctx.sandbox_mode.as_str();
+        let container_args = build_container_run_args(
+            ctx.sandbox_mode,
+            ctx.sandbox_image,
+            ctx.ca_cert_path,
+            ctx.work_dir,
+            ctx.proxy_port,
+            ctx.extra_env,
+            cmd_str,
+            &args,
+        )?;
+        let mut c = Command::new(runtime_bin);
+        c.args(&container_args)
+            .current_dir(ctx.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    };
 
     let (mut child, mut containment) = ProcessContainment::spawn_contained(&mut cmd)
         .with_context(|| format!("Failed to spawn scenario command: {cmd_str}"))?;
 
+    let root_pid = child.id();
     proxy.attributor.set_root_hint(RootProcessHint {
-        pid: child.id(),
+        pid: root_pid,
         name: Some(display_bin),
     });
 
+    // Observe direct non-proxy TCP/UDP connections made by the target process tree in env mode.
+    let bypass_watcher = if ctx.sandbox_mode == SandboxMode::Env {
+        root_pid.map(|pid| ProxyBypassWatcher::start(pid, ctx.proxy_port))
+    } else {
+        None
+    };
+
     let mut timed_out = false;
-    let exit_code = if let Some(hold_ms) = scenario.idle_hold_ms {
+    let mut cancelled = false;
+    let exit_code = if scenario.interactive {
+        tokio::select! {
+            _ = wait_flag_true(cancel_rx) => {
+                cancelled = true;
+                None
+            }
+            _ = wait_flag_true(stop_rx) => {
+                Some(0)
+            }
+            res = child.wait() => {
+                match res {
+                    Ok(status) => status.code(),
+                    Err(_) => Some(-1),
+                }
+            }
+        }
+    } else if let Some(hold_ms) = scenario.idle_hold_ms {
         let hold_dur = Duration::from_millis(hold_ms);
         let wait_fut = async {
             // Even if the launcher exits early after spawning a detached GUI child,
@@ -1066,24 +1271,24 @@ async fn run_scenario(
                 Err(_) => Some(0),
             }
         };
-        if let Some(crx) = cancel_rx {
-            tokio::select! {
-                _ = crx.changed() => {
-                    containment.kill_all();
-                    let _ = child.kill().await;
-                    bail!("Capture cancelled");
-                }
-                code = wait_fut => code
-            }
-        } else {
-            wait_fut.await
-        }
-    } else if let Some(crx) = cancel_rx {
         tokio::select! {
-            _ = crx.changed() => {
-                containment.kill_all();
-                let _ = child.kill().await;
-                bail!("Capture cancelled");
+            _ = wait_flag_true(cancel_rx) => {
+                cancelled = true;
+                None
+            }
+            _ = wait_flag_true(stop_rx) => {
+                Some(0)
+            }
+            code = wait_fut => code
+        }
+    } else {
+        tokio::select! {
+            _ = wait_flag_true(cancel_rx) => {
+                cancelled = true;
+                None
+            }
+            _ = wait_flag_true(stop_rx) => {
+                Some(0)
             }
             res = tokio::time::timeout(timeout, child.wait()) => {
                 match res {
@@ -1096,15 +1301,12 @@ async fn run_scenario(
                 }
             }
         }
+    };
+
+    let bypassed = if let Some(watcher) = bypass_watcher {
+        watcher.stop().await
     } else {
-        match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => status.code(),
-            Ok(Err(_)) => Some(-1),
-            Err(_) => {
-                timed_out = true;
-                None
-            }
-        }
+        Vec::new()
     };
 
     // Always reap the entire process tree (including detached descendants) on scenario exit.
@@ -1112,12 +1314,19 @@ async fn run_scenario(
     let _ = child.kill().await;
     let _ = child.wait().await;
 
-    Ok(ScenarioRunSummary {
-        name: scenario.name.clone(),
-        command: display_cmd,
-        started_at,
-        duration_ms: start_instant.elapsed().as_millis() as u64,
-        exit_code,
-        timed_out,
-    })
+    if cancelled {
+        bail!("Capture cancelled");
+    }
+
+    Ok((
+        ScenarioRunSummary {
+            name: scenario.name.clone(),
+            command: display_cmd,
+            started_at,
+            duration_ms: start_instant.elapsed().as_millis() as u64,
+            exit_code,
+            timed_out,
+        },
+        bypassed,
+    ))
 }

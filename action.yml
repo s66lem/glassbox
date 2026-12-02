@@ -1,0 +1,252 @@
+name: "Glassbox Privacy Audit"
+description: "Run a clean-room runtime telemetry X-Ray, enforce privacy policy gates, diff against a baseline, and upload SARIF 2.1.0 findings."
+author: "Glassbox"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  command:
+    description: "Target command and arguments to audit (passed after `--`, parsed safely without eval)"
+    required: true
+  name:
+    description: "Display name for the audited app"
+    required: false
+    default: ""
+  version:
+    description: "Version label for this snapshot (defaults to short commit SHA or 'ci')"
+    required: false
+    default: ""
+  electron:
+    description: "Inject Chromium/Electron proxy and SPKI pin flags ('true' or 'false')"
+    required: false
+    default: "false"
+  hold-ms:
+    description: "Hold a GUI/Electron app open for this many milliseconds before stopping"
+    required: false
+    default: ""
+  verify-opt-out:
+    description: "Re-run with standard telemetry opt-out variables (DO_NOT_TRACK=1, etc.) ('true' or 'false')"
+    required: false
+    default: "false"
+  min-score:
+    description: "Fail the workflow if the privacy score is withheld or below this threshold (0..100)"
+    required: false
+    default: ""
+  policy:
+    description: "Path to a Glassbox JSON privacy policy file"
+    required: false
+    default: ""
+  sarif-file:
+    description: "Path to write SARIF 2.1.0 findings (default: glassbox-results.sarif)"
+    required: false
+    default: "glassbox-results.sarif"
+  upload-sarif:
+    description: "Upload SARIF findings to GitHub Code Scanning ('true' or 'false')"
+    required: false
+    default: "false"
+  har-file:
+    description: "Optional path to write redacted HAR 1.2 traffic export"
+    required: false
+    default: ""
+  baseline-report:
+    description: "Optional path to a prior Glassbox TelemetryReport JSON for regression diffing"
+    required: false
+    default: ""
+  fail-on-regression:
+    description: "Fail the workflow if diffing against baseline-report finds a privacy regression"
+    required: false
+    default: "false"
+  fail-on-inconclusive:
+    description: "Fail the workflow if diffing against baseline-report is inconclusive"
+    required: false
+    default: "false"
+  glassbox-version:
+    description: "Glassbox release tag to install (e.g. 'v0.3.0' or 'latest')"
+    required: false
+    default: "latest"
+  working-directory:
+    description: "Working directory for running the audit"
+    required: false
+    default: "."
+
+outputs:
+  score:
+    description: "Numeric privacy score (0-100) or empty when withheld"
+    value: ${{ steps.run.outputs.score }}
+  grade:
+    description: "Privacy letter grade (A-F or —)"
+    value: ${{ steps.run.outputs.grade }}
+  health:
+    description: "Capture health (ok, degraded, failed)"
+    value: ${{ steps.run.outputs.health }}
+  report-path:
+    description: "Path to the generated TelemetryReport JSON"
+    value: ${{ steps.run.outputs.report_path }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 file"
+    value: ${{ steps.run.outputs.sarif_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Glassbox
+      id: install
+      shell: bash
+      env:
+        GLASSBOX_VERSION: ${{ inputs.glassbox-version }}
+      run: |
+        set -euo pipefail
+        if command -v glassbox >/dev/null 2>&1; then
+          echo "Using pre-installed glassbox: $(glassbox --version)"
+          exit 0
+        fi
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}-${ARCH}" in
+          Linux-x86_64)   TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Linux-aarch64)  TARGET="aarch64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Darwin-arm64)   TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          Darwin-x86_64)  TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          *) echo "Unsupported runner platform: ${OS}-${ARCH}" >&2; exit 1 ;;
+        esac
+
+        if [ "${GLASSBOX_VERSION}" = "latest" ]; then
+          BASE_URL="https://github.com/s66lem/glassbox/releases/latest/download"
+        else
+          BASE_URL="https://github.com/s66lem/glassbox/releases/download/${GLASSBOX_VERSION}"
+        fi
+
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        ASSET="glassbox-${TARGET}.${EXT}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+        curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+
+        EXPECTED="$(grep -E "  ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
+        if [ -z "${EXPECTED}" ]; then
+          echo "Could not find SHA-256 checksum for ${ASSET}" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        fi
+        if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+          echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}" >&2
+          exit 1
+        fi
+
+        BIN_DIR="${RUNNER_TEMP}/glassbox-bin"
+        mkdir -p "${BIN_DIR}"
+        if [ "${EXT}" = "tar.gz" ]; then
+          tar -xzf "${TMP_DIR}/${ASSET}" -C "${BIN_DIR}"
+        else
+          unzip -q "${TMP_DIR}/${ASSET}" -d "${BIN_DIR}"
+        fi
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run Glassbox Audit
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GB_COMMAND: ${{ inputs.command }}
+        GB_NAME: ${{ inputs.name }}
+        GB_VERSION: ${{ inputs.version }}
+        GB_ELECTRON: ${{ inputs.electron }}
+        GB_HOLD_MS: ${{ inputs.hold-ms }}
+        GB_VERIFY_OPT_OUT: ${{ inputs.verify-opt-out }}
+        GB_MIN_SCORE: ${{ inputs.min-score }}
+        GB_POLICY: ${{ inputs.policy }}
+        GB_SARIF: ${{ inputs.sarif-file }}
+        GB_HAR: ${{ inputs.har-file }}
+        GB_BASELINE: ${{ inputs.baseline-report }}
+        GB_FAIL_REGRESSION: ${{ inputs.fail-on-regression }}
+        GB_FAIL_INCONCLUSIVE: ${{ inputs.fail-on-inconclusive }}
+        GB_DATA_DIR: ${{ runner.temp }}/glassbox-workspace
+      run: |
+        set -euo pipefail
+        mkdir -p "${GB_DATA_DIR}"
+        VER="${GB_VERSION:-${GITHUB_SHA:0:7}}"
+        [ -n "${VER}" ] || VER="ci"
+
+        ARGS=(--data-dir "${GB_DATA_DIR}" audit --ver "${VER}")
+        [ -n "${GB_NAME}" ] && ARGS+=(--name "${GB_NAME}")
+        [ "${GB_ELECTRON}" = "true" ] && ARGS+=(--electron)
+        [ -n "${GB_HOLD_MS}" ] && ARGS+=(--hold-ms "${GB_HOLD_MS}")
+        [ "${GB_VERIFY_OPT_OUT}" = "true" ] && ARGS+=(--verify-opt-out)
+        [ -n "${GB_MIN_SCORE}" ] && ARGS+=(--min-score "${GB_MIN_SCORE}")
+        [ -n "${GB_POLICY}" ] && ARGS+=(--policy "${GB_POLICY}")
+        [ -n "${GB_SARIF}" ] && ARGS+=(--sarif "${GB_SARIF}")
+        [ -n "${GB_HAR}" ] && ARGS+=(--har "${GB_HAR}")
+
+        # Split GB_COMMAND safely via Python shlex (no shell eval).
+        mapfile -t CMD_PARTS < <(python3 -c 'import os, shlex; print("\n".join(shlex.split(os.environ["GB_COMMAND"])))')
+        ARGS+=(-- "${CMD_PARTS[@]}")
+
+        AUDIT_EXIT=0
+        glassbox "${ARGS[@]}" || AUDIT_EXIT=$?
+
+        REPORT_PATH="$(find "${GB_DATA_DIR}/data/reports" -type f -name '*.json' | head -n 1 || true)"
+        echo "report_path=${REPORT_PATH}" >> "${GITHUB_OUTPUT}"
+        echo "sarif_path=${GB_SARIF}" >> "${GITHUB_OUTPUT}"
+
+        if [ -n "${REPORT_PATH}" ] && [ -f "${REPORT_PATH}" ]; then
+          python3 - "${REPORT_PATH}" "${GITHUB_OUTPUT}" "${GITHUB_STEP_SUMMARY:-}" <<'PY'
+        import json, sys
+        rep_path, out_path, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
+        with open(rep_path, "r", encoding="utf-8") as f:
+            r = json.load(f)
+        ns = r.get("normalSummary", {})
+        score = ns.get("privacyScore")
+        grade = ns.get("privacyGrade", "—")
+        health = r.get("health", "unknown")
+        with open(out_path, "a", encoding="utf-8") as out:
+            out.write(f"score={'' if score is None else score}\n")
+            out.write(f"grade={grade}\n")
+            out.write(f"health={health}\n")
+        if summary_path:
+            score_str = f"{score}{'*' if ns.get('scoreProvisional') else ''}/100 ({grade})" if score is not None else "— (withheld)"
+            lines = [
+                f"## Glassbox Privacy Audit — {r.get('appName', '')} ({r.get('version', '')})",
+                "",
+                "| Metric | Value |",
+                "| --- | --- |",
+                f"| Privacy Score | **{score_str}** |",
+                f"| Verdict | {ns.get('gradeLabel', '')} |",
+                f"| Capture Health | `{health}` |",
+                f"| Requests / Domains | {r.get('summary', {}).get('totalRequests', 0)} reqs / {r.get('summary', {}).get('uniqueDomains', 0)} domains ({r.get('summary', {}).get('telemetryDomains', 0)} telemetry) |",
+            ]
+            opt = r.get("optOutVerification")
+            if opt:
+                lines.append(f"| Opt-Out Check | `{opt.get('status')}` — {opt.get('summary', '')} |")
+            bypass = r.get("bypassedProxyEndpoints") or []
+            if bypass:
+                lines.append(f"| Proxy Bypass | {len(bypass)} direct outbound connection(s) |")
+            lines += ["", ns.get("bottomLine", ""), ""]
+            with open(summary_path, "a", encoding="utf-8") as s:
+                s.write("\n".join(lines))
+        PY
+        fi
+
+        DIFF_EXIT=0
+        if [ -n "${GB_BASELINE}" ] && [ -n "${REPORT_PATH}" ] && [ -f "${REPORT_PATH}" ]; then
+          DIFF_ARGS=(--data-dir "${GB_DATA_DIR}" diff "${GB_BASELINE}" "${REPORT_PATH}")
+          [ "${GB_FAIL_REGRESSION}" = "true" ] && DIFF_ARGS+=(--fail-on-regression)
+          [ "${GB_FAIL_INCONCLUSIVE}" = "true" ] && DIFF_ARGS+=(--fail-on-inconclusive)
+          glassbox "${DIFF_ARGS[@]}" || DIFF_EXIT=$?
+        fi
+
+        if [ "${AUDIT_EXIT}" -ne 0 ]; then
+          exit "${AUDIT_EXIT}"
+        fi
+        exit "${DIFF_EXIT}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif_path != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif_path }}

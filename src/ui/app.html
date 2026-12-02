@@ -1160,6 +1160,7 @@
             <span style="font-weight:600;">${esc(j.label)}</span>
             <div style="display:flex;align-items:center;gap:10px;">
               ${j.status === "running" ? `<span class="mono" style="color:var(--text-muted);">${elapsed} · ${j.requestCount || 0} caught</span>` : ""}
+              ${j.status === "running" && j.interactive ? `<button type="button" class="btn-primary" data-stop-job="${esc(j.id)}">Stop &amp; Analyze</button>` : ""}
               <span class="tag ${tagCls}">${esc(j.status)}</span>
             </div>
           </div>
@@ -1167,6 +1168,19 @@
           ${feed}
         </div>`;
       }).join("");
+      area.querySelectorAll("[data-stop-job]").forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          btn.textContent = "Stopping...";
+          try {
+            await apiPost("/api/jobs/" + encodeURIComponent(btn.dataset.stopJob) + "/stop", {});
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = "Stop & Analyze";
+            showError(err.message);
+          }
+        };
+      });
     }
 
     async function pollJob(jobId) {
@@ -1221,6 +1235,21 @@
       if ((r.tlsBlockedHosts || []).length) {
         lines.push(`## Blocked TLS hosts`, ...r.tlsBlockedHosts.map((h) => `- ${md(h)}`), ``);
       }
+      if ((r.bypassedProxyEndpoints || []).length) {
+        lines.push(
+          `## Direct Connections Bypassing Proxy`,
+          ...r.bypassedProxyEndpoints.map((ep) => `- ${md(ep.protocol)}:${md(ep.remoteAddr)}:${ep.remotePort}${ep.processName ? ` (${md(ep.processName)})` : ""}`),
+          ``
+        );
+      }
+      if (r.optOutVerification) {
+        lines.push(
+          `## Telemetry Opt-Out Verification`,
+          `- Status: ${md(r.optOutVerification.status)}`,
+          `- Summary: ${md(r.optOutVerification.summary)}`,
+          ``
+        );
+      }
       lines.push(`## Domains (${r.domains.length})`);
       const disclosures = new Map(r.disclosures.map((d) => [d.host, d]));
       for (const d of r.domains) {
@@ -1242,6 +1271,27 @@
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(href), 1000);
+    }
+
+    async function exportReportHar(report) {
+      const params = new URLSearchParams({ slug: report.appSlug, version: report.version });
+      if (report.runId) params.set("runId", report.runId);
+      if (report.capturedAt) params.set("capturedAt", report.capturedAt);
+      try {
+        const har = await apiGet("/api/har?" + params.toString());
+        const file = new Blob([JSON.stringify(har, null, 2) + "\n"], { type: "application/json" });
+        const href = URL.createObjectURL(file);
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = `${report.appSlug}-${report.version}`.replace(/[^a-z0-9._-]/gi, "_").slice(0, 150) + ".har";
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+        showToast("Exported redacted HAR 1.2");
+      } catch (err) {
+        showError("HAR export unavailable: " + err.message);
+      }
     }
 
     function requestToCurl(rec, shell = "sh") {
@@ -1601,7 +1651,7 @@
           </div>
           <span class="tag">${esc(plainCategory(d.category))}</span>
         </div>`).join("") : (
-          r.health === "ok" && !(r.tlsBlockedHosts && r.tlsBlockedHosts.length)
+          r.health === "ok" && !(r.tlsBlockedHosts && r.tlsBlockedHosts.length) && !(r.bypassedProxyEndpoints && r.bypassedProxyEndpoints.length)
             ? `<div class="list-row"><div class="row-desc text-safe">No outside servers were contacted during this check.</div></div>`
             : `<div class="list-row"><div class="row-desc text-warn">No outbound requests could be inspected (capture was incomplete or blocked).</div></div>`
         );
@@ -1647,6 +1697,16 @@
       const tlsBanner = (r.tlsBlockedHosts || []).length ? `<div class="callout callout-warn">
         <div class="callout-title" style="font-size:13px;">TLS-Pinned / Blocked Hosts</div>
         <div class="callout-body">Rejected Glassbox inspection certificate for: ${r.tlsBlockedHosts.map((h) => `<code>${esc(h)}</code>`).join(", ")}</div>
+      </div>` : "";
+
+      const bypassBanner = (r.bypassedProxyEndpoints || []).length ? `<div class="callout callout-warn">
+        <div class="callout-title" style="font-size:13px;">Direct Connections Bypassed Proxy (${r.bypassedProxyEndpoints.length})</div>
+        <div class="callout-body">Target ignored proxy environment variables and connected directly to: ${r.bypassedProxyEndpoints.map((ep) => `<code>${esc(ep.protocol)}:${esc(ep.remoteAddr)}:${ep.remotePort}</code>`).join(", ")}</div>
+      </div>` : "";
+
+      const optOutBanner = r.optOutVerification ? `<div class="callout">
+        <div class="callout-title" style="font-size:13px;">Telemetry Opt-Out Verification: ${esc(String(r.optOutVerification.status || "").replace(/_/g, " "))}</div>
+        <div class="callout-body">${esc(r.optOutVerification.summary || "")}</div>
       </div>` : "";
 
       const scenarioRows = (r.scenarios || []).map((sc) => `
@@ -1708,6 +1768,7 @@
             <button type="button" class="btn-secondary view-tech" id="btn-inspect-all">Raw Packets</button>
             <button type="button" class="btn-secondary" id="btn-copy-md">Copy Markdown</button>
             <button type="button" class="btn-secondary" id="btn-export-json">Export JSON</button>
+            <button type="button" class="btn-secondary" id="btn-export-har">Export HAR</button>
             <button type="button" class="btn-secondary" id="btn-delete">Delete</button>
             <div class="actions" id="delete-confirmation" role="group" aria-label="Delete this snapshot?" hidden>
               <span class="sub">Delete?</span>
@@ -1719,6 +1780,8 @@
 
         <div class="view-normal">
           ${tlsBannerPlain}
+          ${bypassBanner}
+          ${optOutBanner}
           <div class="callout">
             <div class="callout-title">${esc(ns.caughtLine || "")}</div>
             <div class="callout-body">${esc(ns.bottomLine || "")}</div>
@@ -1743,6 +1806,8 @@
 
         <div class="view-tech">
           ${tlsBanner}
+          ${bypassBanner}
+          ${optOutBanner}
           <div class="metric-strip">
             <div class="metric-cell"><div class="metric-label">Requests</div><div class="metric-val">${r.summary.totalRequests}</div></div>
             <div class="metric-cell"><div class="metric-label">Body Bytes</div><div class="metric-val">${fmtBytes(r.summary.totalRequestBytes)}</div></div>
@@ -1919,6 +1984,16 @@
                     <input id="f-electron" type="checkbox"> Desktop / Electron app <span class="view-tech" style="color:var(--text-muted);">(proxy + QUIC off + leaf SPKI pin)</span>
                   </span>
                 </label>
+                <label class="field" style="justify-content:flex-end;">
+                  <span style="display:flex;align-items:center;gap:8px;color:var(--text);padding:6px 0;">
+                    <input id="f-interactive" type="checkbox"> Interactive recording <span class="view-tech" style="color:var(--text-muted);">(manual Stop &amp; Analyze)</span>
+                  </span>
+                </label>
+                <label class="field" style="justify-content:flex-end;">
+                  <span style="display:flex;align-items:center;gap:8px;color:var(--text);padding:6px 0;">
+                    <input id="f-verify-opt-out" type="checkbox"> Verify telemetry opt-out <span class="view-tech" style="color:var(--text-muted);">(re-run with DO_NOT_TRACK=1 etc.)</span>
+                  </span>
+                </label>
               </div>
             </details>
 
@@ -2081,6 +2156,8 @@
         if (mdBtn && rep) mdBtn.onclick = () => copyText(reportToMarkdown(rep), "Markdown");
         const jsBtn = document.getElementById("btn-export-json");
         if (jsBtn && rep) jsBtn.onclick = () => exportReportJson(rep);
+        const harBtn = document.getElementById("btn-export-har");
+        if (harBtn && rep) harBtn.onclick = () => exportReportHar(rep);
         if (rep) bindReportDeletion(route);
       }
 
@@ -2155,10 +2232,14 @@
           const holdVal = (document.getElementById("f-hold")?.value || "").trim();
           const holdMs = holdVal ? Number(holdVal) : null;
           const electron = Boolean(document.getElementById("f-electron")?.checked);
+          const interactive = Boolean(document.getElementById("f-interactive")?.checked);
+          const verifyOptOut = Boolean(document.getElementById("f-verify-opt-out")?.checked);
           state.prefillCmd = "";
           if (submitBtn) submitBtn.disabled = true;
           try {
-            const job = await apiPost("/api/audit", { command: cmd, args, name, version, electron, holdMs });
+            const job = await apiPost("/api/audit", {
+              command: cmd, args, name, version, electron, holdMs, interactive, verifyOptOut,
+            });
             await pollJob(job.id);
           } catch (err) {
             errEl.textContent = err.message;

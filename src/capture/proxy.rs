@@ -269,6 +269,8 @@ pub struct MitmProxyOptions {
     /// Optional JSONL spool file path to stream records to disk with a byte budget.
     pub spool_path: Option<PathBuf>,
     pub max_spool_bytes: Option<usize>,
+    /// Optional bind address override (defaults to `127.0.0.1:0`; container sandbox mode may bind `0.0.0.0:0`).
+    pub bind_addr: Option<SocketAddr>,
 }
 
 /// Unified byte-bounded record sink: in-memory records and optional JSONL spool stay 1:1
@@ -435,9 +437,12 @@ impl GlassboxMitmProxy {
             None
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let bind_addr = options
+            .bind_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let listener = TcpListener::bind(bind_addr)
             .await
-            .context("Failed to bind Glassbox MITM proxy on 127.0.0.1:0")?;
+            .with_context(|| format!("Failed to bind Glassbox MITM proxy on {bind_addr}"))?;
         let port = listener.local_addr()?.port();
 
         let (accept_stop_tx, mut accept_stop_rx) = watch::channel(false);
@@ -810,14 +815,281 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-async fn relay_upgrade(downstream: OnUpgrade, upstream: OnUpgrade) {
-    if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
-        let _ = tokio::io::copy_bidirectional(
-            &mut TokioIo::new(downstream),
-            &mut TokioIo::new(upstream),
-        )
-        .await;
+const MAX_WS_MSG_BYTES: usize = 256 * 1024;
+const MAX_WS_MSGS_PER_CONN: usize = 100;
+
+struct WsRelayContext {
+    state: Arc<ProxyState>,
+    scenario: String,
+    protocol: String,
+    url: String,
+    host: String,
+    port: u16,
+    path: String,
+    query: String,
+    process: ProcessAttribution,
+}
+
+enum WsParseStep {
+    Header,
+    Payload {
+        fin: bool,
+        mask: Option<[u8; 4]>,
+        remaining: u64,
+        pos: usize,
+        is_control: bool,
+    },
+}
+
+struct WsClientInspector {
+    step: WsParseStep,
+    hdr_buf: Vec<u8>,
+    msg_opcode: Option<u8>,
+    msg_buf: Vec<u8>,
+    msg_overflowed: bool,
+    emitted: usize,
+    corrupted: bool,
+}
+
+impl WsClientInspector {
+    fn new() -> Self {
+        Self {
+            step: WsParseStep::Header,
+            hdr_buf: Vec::with_capacity(14),
+            msg_opcode: None,
+            msg_buf: Vec::new(),
+            msg_overflowed: false,
+            emitted: 0,
+            corrupted: false,
+        }
     }
+
+    fn feed(&mut self, mut data: &[u8], ctx: &WsRelayContext) {
+        if self.corrupted || self.emitted >= MAX_WS_MSGS_PER_CONN {
+            return;
+        }
+        while !data.is_empty() && !self.corrupted && self.emitted < MAX_WS_MSGS_PER_CONN {
+            match &mut self.step {
+                WsParseStep::Header => {
+                    self.hdr_buf.push(data[0]);
+                    data = &data[1..];
+                    if self.hdr_buf.len() < 2 {
+                        continue;
+                    }
+                    let b0 = self.hdr_buf[0];
+                    let b1 = self.hdr_buf[1];
+                    let fin = (b0 & 0x80) != 0;
+                    let opcode = b0 & 0x0f;
+                    let masked = (b1 & 0x80) != 0;
+                    let len7 = b1 & 0x7f;
+                    let ext_len_bytes = match len7 {
+                        126 => 2usize,
+                        127 => 8usize,
+                        _ => 0usize,
+                    };
+                    let mask_bytes = if masked { 4usize } else { 0usize };
+                    let needed = 2 + ext_len_bytes + mask_bytes;
+                    if self.hdr_buf.len() < needed {
+                        continue;
+                    }
+
+                    let payload_len: u64 = match len7 {
+                        126 => u16::from_be_bytes([self.hdr_buf[2], self.hdr_buf[3]]) as u64,
+                        127 => {
+                            let raw = u64::from_be_bytes([
+                                self.hdr_buf[2],
+                                self.hdr_buf[3],
+                                self.hdr_buf[4],
+                                self.hdr_buf[5],
+                                self.hdr_buf[6],
+                                self.hdr_buf[7],
+                                self.hdr_buf[8],
+                                self.hdr_buf[9],
+                            ]);
+                            if (raw >> 63) != 0 {
+                                self.corrupted = true;
+                                return;
+                            }
+                            raw
+                        }
+                        n => n as u64,
+                    };
+                    let mask = if masked {
+                        let m = &self.hdr_buf[2 + ext_len_bytes..needed];
+                        Some([m[0], m[1], m[2], m[3]])
+                    } else {
+                        None
+                    };
+                    self.hdr_buf.clear();
+
+                    let is_control = (opcode & 0x08) != 0;
+                    if !is_control {
+                        match opcode {
+                            1 | 2 => {
+                                self.msg_opcode = Some(opcode);
+                                self.msg_buf.clear();
+                                self.msg_overflowed = false;
+                            }
+                            0 => {
+                                if self.msg_opcode.is_none() {
+                                    self.corrupted = true;
+                                    return;
+                                }
+                            }
+                            _ => {
+                                self.corrupted = true;
+                                return;
+                            }
+                        }
+                    }
+
+                    if payload_len == 0 {
+                        if !is_control && fin {
+                            self.finish_message(ctx);
+                        }
+                        self.step = WsParseStep::Header;
+                    } else {
+                        self.step = WsParseStep::Payload {
+                            fin,
+                            mask,
+                            remaining: payload_len,
+                            pos: 0,
+                            is_control,
+                        };
+                    }
+                }
+                WsParseStep::Payload {
+                    fin,
+                    mask,
+                    remaining,
+                    pos,
+                    is_control,
+                } => {
+                    let take = (*remaining).min(data.len() as u64) as usize;
+                    let chunk = &data[..take];
+                    data = &data[take..];
+
+                    if !*is_control && !self.msg_overflowed {
+                        if self.msg_buf.len().saturating_add(take) <= MAX_WS_MSG_BYTES {
+                            if let Some(m) = mask {
+                                for (i, &b) in chunk.iter().enumerate() {
+                                    self.msg_buf.push(b ^ m[(*pos + i) & 3]);
+                                }
+                            } else {
+                                self.msg_buf.extend_from_slice(chunk);
+                            }
+                        } else {
+                            self.msg_overflowed = true;
+                            self.msg_buf.clear();
+                        }
+                    }
+                    *pos = pos.saturating_add(take);
+                    *remaining -= take as u64;
+
+                    if *remaining == 0 {
+                        let done_data = !*is_control && *fin;
+                        self.step = WsParseStep::Header;
+                        if done_data {
+                            self.finish_message(ctx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_message(&mut self, ctx: &WsRelayContext) {
+        let Some(opcode) = self.msg_opcode.take() else {
+            return;
+        };
+        if self.msg_overflowed || self.msg_buf.is_empty() {
+            self.msg_buf.clear();
+            self.msg_overflowed = false;
+            return;
+        }
+        let payload = std::mem::take(&mut self.msg_buf);
+        self.emitted += 1;
+
+        let mut headers = BTreeMap::new();
+        let (opcode_label, content_type) = if opcode == 1 {
+            let trimmed = std::str::from_utf8(&payload)
+                .map(str::trim)
+                .unwrap_or("");
+            let ct = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            ("text", ct)
+        } else {
+            ("binary", "application/octet-stream")
+        };
+        headers.insert("content-type".to_string(), content_type.to_string());
+        headers.insert("x-glassbox-ws-opcode".to_string(), opcode_label.to_string());
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let rec = CaptureRecord {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            elapsed_ms: ctx.state.started_at.elapsed().as_millis() as u64,
+            scenario: ctx.scenario.clone(),
+            protocol: ctx.protocol.clone(),
+            method: "WS_SEND".to_string(),
+            url: ctx.url.clone(),
+            host: ctx.host.clone(),
+            port: ctx.port,
+            path: ctx.path.clone(),
+            query: ctx.query.clone(),
+            request_headers: headers,
+            request_body_base64: b64,
+            request_body_bytes: payload.len(),
+            response_status: Some(101),
+            response_headers: None,
+            response_body_bytes: Some(0),
+            duration_ms: 0,
+            process: ctx.process.clone(),
+            outcome: Some(CaptureOutcome::Inspected),
+            error: None,
+        };
+        push_record(&ctx.state, rec);
+    }
+}
+
+async fn relay_upgrade(downstream: OnUpgrade, upstream: OnUpgrade, ctx: WsRelayContext) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) else {
+        return;
+    };
+    let (mut down_read, mut down_write) = tokio::io::split(TokioIo::new(downstream));
+    let (mut up_read, mut up_write) = tokio::io::split(TokioIo::new(upstream));
+
+    let c2s = async {
+        let mut inspector = WsClientInspector::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match down_read.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if up_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    inspector.feed(&buf[..n], &ctx);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = up_write.shutdown().await;
+    };
+
+    let s2c = async {
+        let _ = tokio::io::copy(&mut up_read, &mut down_write).await;
+        let _ = down_write.shutdown().await;
+    };
+
+    let _ = tokio::join!(c2s, s2c);
 }
 
 async fn handle_outer_request(
@@ -1527,11 +1799,31 @@ async fn forward_and_capture(
 
             if status == StatusCode::SWITCHING_PROTOCOLS {
                 if let Some(downstream) = downstream_upgrade.filter(|_| websocket_accepted) {
+                    let ws_ctx = guard.record.as_ref().map(|rec| {
+                        let ws_proto = if rec.protocol == "https" { "wss" } else { "ws" };
+                        let ws_url = rec
+                            .url
+                            .replacen("https://", "wss://", 1)
+                            .replacen("http://", "ws://", 1);
+                        WsRelayContext {
+                            state: Arc::clone(&state),
+                            scenario: rec.scenario.clone(),
+                            protocol: ws_proto.to_string(),
+                            url: ws_url,
+                            host: rec.host.clone(),
+                            port: rec.port,
+                            path: rec.path.clone(),
+                            query: rec.query.clone(),
+                            process: rec.process.clone(),
+                        }
+                    });
                     if let Some(rec) = guard.record_mut() {
                         rec.response_body_bytes = Some(0);
                     }
                     guard.finish_now();
-                    state.spawn_worker(relay_upgrade(downstream, upgrade::on(&mut resp)));
+                    if let Some(ctx) = ws_ctx {
+                        state.spawn_worker(relay_upgrade(downstream, upgrade::on(&mut resp), ctx));
+                    }
                     let headers = response.headers_mut();
                     headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
                     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));

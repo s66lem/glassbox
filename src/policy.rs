@@ -12,6 +12,7 @@ pub struct PrivacyPolicy {
     pub min_score: Option<u8>,
     pub require_healthy: bool,
     pub deny_tls_blocked: bool,
+    pub deny_proxy_bypass: bool,
     pub deny_provisional: bool,
     pub deny_telemetry_domains: bool,
     pub deny_categories: Vec<FieldRiskCategory>,
@@ -162,6 +163,17 @@ pub fn evaluate_policy(report: &TelemetryReport, policy: &PrivacyPolicy) -> Poli
                 format!("TLS inspection was blocked for {host}"),
             );
             item.host = Some(host);
+            violations.push(item);
+        }
+    }
+    if policy.deny_proxy_bypass && !report.bypassed_proxy_endpoints.is_empty() {
+        for ep in &report.bypassed_proxy_endpoints {
+            let target = format!("{}:{}:{}", ep.protocol, ep.remote_addr, ep.remote_port);
+            let mut item = violation(
+                "denyProxyBypass",
+                format!("Target bypassed proxy with direct connection to {target}"),
+            );
+            item.host = Some(ep.remote_addr.clone());
             violations.push(item);
         }
     }

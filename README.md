@@ -27,10 +27,10 @@
 
 | Stage | Behavior |
 | --- | --- |
-| **Capture** | Runs targets with an ephemeral root CA, a loopback HTTP/1.1 + HTTP/2 (ALPN) + WebSocket MITM proxy, isolated home/temp directories, and socket-to-PID attribution. |
-| **Decode & Classify** | Unpacks chained compression and structured payloads (JSON, NDJSON, OTLP attributes, Sentry envelopes, form/query, multipart, MessagePack, schemaless Protobuf), classifies domains and fields, and redacts credential samples. |
-| **Score & Gate** | Assigns eligible runs a `0–100` (`A`–`F`) privacy score with itemized deductions, enforces `--min-score` / `--policy` guardrails, and exports SARIF 2.1.0 for GitHub Code Scanning. |
-| **Diff & View** | Compares consecutive versions with run-health gating (`--fail-on-regression`) and publishes to a native desktop app (`glassbox-gui`), local browser UI (`glassbox ui`), Markdown diff cards, and an interactive static HTML site (`site/`). |
+| **Capture** | Runs targets with an ephemeral root CA, a loopback HTTP/1.1 + HTTP/2 (ALPN) + WebSocket frame-inspecting MITM proxy, isolated home/temp directories (or optional `--sandbox docker\|podman` container), socket-to-PID attribution, and OS socket-table proxy-bypass detection. |
+| **Decode & Classify** | Unpacks chained compression and structured payloads (JSON, NDJSON, GraphQL, OTLP JSON & binary Protobuf, gRPC framed messages, Sentry envelopes, form/query, multipart, MessagePack, CBOR, schemaless Protobuf), classifies domains and fields, verifies opt-outs (`--verify-opt-out`), and redacts credential samples. |
+| **Score & Gate** | Assigns eligible runs a `0–100` (`A`–`F`) privacy score with itemized deductions, enforces `--min-score` / `--policy` guardrails, and exports SARIF 2.1.0 (for GitHub Code Scanning) and redacted HAR 1.2 (`glassbox export`). |
+| **Diff & View** | Compares consecutive versions with run-health gating (`--fail-on-regression`), supports interactive recording (`--interactive`), reusable GitHub Actions (`action.yml`), and publishes to a native desktop app (`glassbox-gui`), local browser UI (`glassbox ui`), Markdown diff cards, and an interactive static HTML site (`site/`). |
 
 ## Install
 
@@ -105,6 +105,18 @@ glassbox list
 
 # Audit an Electron/Chromium app (holds for 12s, then forcibly terminates the process tree)
 glassbox audit --electron --hold-ms 12000 -- /path/to/electron-app
+
+# Interactive recording (use the app, then press Enter or Ctrl+C to stop and analyze)
+glassbox audit --interactive -- /path/to/app
+
+# Verify whether standard opt-out env vars (DO_NOT_TRACK=1, etc.) silence telemetry
+glassbox audit --verify-opt-out --npm create-next-app -- --help
+
+# Run inside an optional read-only Docker/Podman container sandbox and export redacted HAR 1.2
+glassbox audit --sandbox docker --sandbox-image node:22-alpine --har out.har -- node -v
+
+# Export any saved snapshot to redacted HAR 1.2
+glassbox export prisma-cli 6.6.0 --format har -o prisma.har
 
 # Capture, decode, diff, and rebuild site/ for a multi-version profile
 glassbox run-profile profiles/prisma-cli.json
